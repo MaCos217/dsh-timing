@@ -1,6 +1,6 @@
 # dsh-timing
 
-面向音游制谱与音频分析的 **DeepSeek Harness (DSH)** 插件（Mapper Edition · Gemini Neon 离线工作台）。零深度学习重依赖，仅需 Python `numpy` + `scipy` 与 `ffmpeg`。
+面向音游制谱与音频分析的 **DeepSeek Harness (DSH)** 插件（Mapper Edition · Gemini Neon 离线工作台）。零深度学习重依赖、免装 `ffmpeg`（常规 MP3/WAV/FLAC/OGG 内置 `miniaudio` 解码），首次运行自动创建私有虚拟环境安装 Python 依赖。
 
 ## 核心能力
 
@@ -14,15 +14,15 @@
 ## 前置依赖
 
 - **Node.js** `>= 22`（DeepSeek Harness 运行环境）
-- **Python 3** + `numpy` + `scipy`：
-  ```bash
-  pip install -r requirements.txt
-  ```
-- **ffmpeg / ffprobe**（加入系统 `PATH`）
+- **Python 3**（`>= 3.9`，Windows 推荐 Python 3.12）：
+  - **免手动 `pip install`**：首次运行 `analyze_song` 时，插件会自动在 `~/.dsh/cache/dsh-timing-venv` 创建私有虚拟环境并安装 `requirements.txt`（`numpy`、`scipy`、`miniaudio`），插件升级也不会反复重装。
+- **ffmpeg / ffprobe（可选）**：
+  - **MP3 / WAV / FLAC / OGG 无需安装 ffmpeg**（默认通过 `miniaudio` 直接解码与重采样）。
+  - 仅在分析 `m4a` / `aac` / `opus` / `wma` 等冷门格式时，才需要安装 `ffmpeg` / `ffprobe` 并加入系统 `PATH` 作为回退。
 
 > 如需指定特定 Python 解释器，可设置环境变量 `DSH_TIMING_PYTHON`（同时兼容旧变量 `DSH_SONG_ANALYZER_PYTHON`）。
 >
-> **Windows 11 提示**：若在 Python 3.15 等极新版本遇到 `scipy` 的 `_sigtools` 被 Smart App Control（智能应用控制）拦截报错，建议改用 **Python 3.12** 并设置环境变量 `DSH_TIMING_PYTHON` 指向该解释器。
+> **Windows 11 提示**：插件在 Windows 上会优先自动查找 `py -3.12` / `py -3.11` / `py -3.13`。若你在 Python 3.15 等极新版本遇到 `scipy` 的 `_sigtools` 被 Smart App Control（智能应用控制）拦截报错，建议安装 **Python 3.12**（或设置环境变量 `DSH_TIMING_PYTHON` 指向该解释器）。
 
 ## 安装到 DeepSeek Harness
 

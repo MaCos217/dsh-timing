@@ -1,4 +1,4 @@
-"""Universal audio loader via ffmpeg/ffprobe with codec & encoder-delay metadata."""
+"""Universal audio loader: miniaudio-first (MP3/WAV/FLAC/OGG) with ffmpeg/ffprobe fallback."""
 
 from __future__ import annotations
 
@@ -10,6 +10,11 @@ from dataclasses import dataclass, asdict
 from typing import Optional
 
 import numpy as np
+
+try:
+    import miniaudio
+except ImportError:
+    miniaudio = None  # type: ignore[assignment]
 
 
 LOSSY_CODECS = {"mp3", "aac", "opus", "vorbis", "wma", "wmav2", "ac3"}
@@ -40,21 +45,70 @@ class AudioInfo:
         return asdict(self)
 
 
-def _check_binary(name: str) -> str:
-    path = shutil.which(name)
-    if not path:
-        raise RuntimeError(
-            f"未找到 `{name}`。请安装 FFmpeg 并将其加入系统 PATH（支持 mp3/flac/wav/ogg/m4a/opus 等全格式解码）。"
-        )
-    return path
+def _missing_ffmpeg_message(path: str, tool_name: str, miniaudio_err: Optional[Exception] = None) -> str:
+    ext = os.path.splitext(path)[1].lower() or "未知格式"
+    detail = f"（miniaudio 报错：{miniaudio_err}）" if miniaudio_err else ""
+    return (
+        f"无法解码音频（{ext}），且系统未找到 `{tool_name}`{detail}。"
+        f"MP3 / WAV / FLAC / OGG 无需安装 ffmpeg，仅 m4a / aac / opus / wma 等冷门格式才需要安装 ffmpeg 并加入系统 PATH。"
+    )
 
 
-def probe_audio(path: str) -> AudioInfo:
-    """Inspect audio container/codec metadata using ffprobe."""
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"音频文件不存在: {path}")
+def _miniaudio_format_names(path: str, file_format: object) -> tuple[str, str]:
+    """Map miniaudio.FileFormat (or file extension) to (codec, container)."""
+    if miniaudio is not None:
+        fmt_map = {
+            miniaudio.FileFormat.MP3: ("mp3", "mp3"),
+            miniaudio.FileFormat.WAV: ("pcm", "wav"),
+            miniaudio.FileFormat.FLAC: ("flac", "flac"),
+            miniaudio.FileFormat.VORBIS: ("vorbis", "ogg"),
+        }
+        if file_format in fmt_map:
+            return fmt_map[file_format]
 
-    ffprobe = _check_binary("ffprobe")
+    ext = os.path.splitext(path)[1].lstrip(".").lower()
+    if ext == "ogg":
+        return "vorbis", "ogg"
+    if ext == "wav":
+        return "pcm", "wav"
+    return (ext or "unknown"), (ext or "unknown")
+
+
+def _probe_with_miniaudio(path: str) -> AudioInfo:
+    if miniaudio is None:
+        raise RuntimeError("miniaudio 未安装")
+
+    ma_info = miniaudio.get_file_info(path)
+    sr = int(ma_info.sample_rate or 44100)
+    channels = int(ma_info.nchannels or 2)
+    duration = float(ma_info.duration or 0.0)
+    codec, container = _miniaudio_format_names(path, getattr(ma_info, "file_format", None))
+
+    file_size = os.path.getsize(path)
+    bitrate_kbps = round((file_size * 8.0) / (duration * 1000.0), 1) if duration > 0 else None
+
+    is_lossy = codec in LOSSY_CODECS
+    warning = ENCODER_DELAY_HINTS_MS.get(codec) if is_lossy else None
+
+    return AudioInfo(
+        path=os.path.abspath(path),
+        filename=os.path.basename(path),
+        sample_rate=sr,
+        channels=channels,
+        duration=duration,
+        codec=codec,
+        container=container,
+        bitrate_kbps=bitrate_kbps,
+        is_lossy=is_lossy,
+        encoder_delay_warning=warning,
+    )
+
+
+def _probe_with_ffprobe(path: str, miniaudio_err: Optional[Exception] = None) -> AudioInfo:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise RuntimeError(_missing_ffmpeg_message(path, "ffprobe", miniaudio_err))
+
     cmd = [
         ffprobe,
         "-v", "error",
@@ -99,10 +153,50 @@ def probe_audio(path: str) -> AudioInfo:
     )
 
 
-def load_audio(path: str, target_sr: int = 44100) -> tuple[np.ndarray, int, AudioInfo]:
-    """Decode any ffmpeg-supported audio file into mono float64 waveform in [-1, 1]."""
-    info = probe_audio(path)
-    ffmpeg = _check_binary("ffmpeg")
+def probe_audio(path: str) -> AudioInfo:
+    """Inspect audio container/codec metadata via miniaudio first, falling back to ffprobe."""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"音频文件不存在: {path}")
+
+    miniaudio_err: Optional[Exception] = None
+    if miniaudio is not None:
+        try:
+            return _probe_with_miniaudio(path)
+        except Exception as exc:
+            miniaudio_err = exc
+
+    return _probe_with_ffprobe(path, miniaudio_err=miniaudio_err)
+
+
+def _decode_with_miniaudio(path: str, target_sr: int) -> np.ndarray:
+    if miniaudio is None:
+        raise RuntimeError("miniaudio 未安装")
+
+    try:
+        decoded = miniaudio.decode_file(
+            path,
+            output_format=miniaudio.SampleFormat.FLOAT32,
+            nchannels=1,
+            sample_rate=target_sr,
+        )
+    except Exception:
+        # Windows C fopen in miniaudio.decode_file can fail on non-ASCII/CJK paths;
+        # reading bytes in Python and calling miniaudio.decode() handles all Unicode paths.
+        with open(path, "rb") as f:
+            raw = f.read()
+        decoded = miniaudio.decode(
+            raw,
+            output_format=miniaudio.SampleFormat.FLOAT32,
+            nchannels=1,
+            sample_rate=target_sr,
+        )
+    return np.asarray(decoded.samples, dtype=np.float32).astype(np.float64)
+
+
+def _decode_with_ffmpeg(path: str, target_sr: int, miniaudio_err: Optional[Exception] = None) -> np.ndarray:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError(_missing_ffmpeg_message(path, "ffmpeg", miniaudio_err))
 
     cmd = [
         ffmpeg,
@@ -114,7 +208,24 @@ def load_audio(path: str, target_sr: int = 44100) -> tuple[np.ndarray, int, Audi
         "pipe:1",
     ]
     proc = subprocess.run(cmd, capture_output=True, check=True)
-    audio = np.frombuffer(proc.stdout, dtype=np.float32).astype(np.float64)
+    return np.frombuffer(proc.stdout, dtype=np.float32).astype(np.float64)
+
+
+def load_audio(path: str, target_sr: int = 22050) -> tuple[np.ndarray, int, AudioInfo]:
+    """Decode audio into mono float64 waveform in [-1, 1] via miniaudio first, falling back to ffmpeg."""
+    info = probe_audio(path)
+
+    miniaudio_err: Optional[Exception] = None
+    audio: Optional[np.ndarray] = None
+    if miniaudio is not None:
+        try:
+            audio = _decode_with_miniaudio(path, target_sr)
+        except Exception as exc:
+            miniaudio_err = exc
+
+    if audio is None:
+        audio = _decode_with_ffmpeg(path, target_sr, miniaudio_err=miniaudio_err)
+
     if audio.size == 0:
         raise ValueError(f"解码后的音频为空: {path}")
 

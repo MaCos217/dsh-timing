@@ -1,8 +1,9 @@
 # V1 Core Dependencies (lightweight, pure CPU)
 numpy>=1.24.0
 scipy>=1.11.0
+miniaudio>=1.59
 
-# System requirement: ffmpeg & ffprobe in PATH
+# Optional system fallback for uncommon formats (m4a/aac/opus/wma): ffmpeg & ffprobe in PATH
 
 # --- V2 Variable Tempo (Upcoming) ---
 # torch>=2.1.0

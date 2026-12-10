@@ -33,4 +33,5 @@ whenToUse: 当用户使用 /timing 呼出，或要求分析音频的 BPM、Offse
 
 ## 排错说明
 
-- 若 `analyze_song` 提示缺少 Python 依赖或 `ffmpeg`，提醒用户安装 `numpy`、`scipy`（`pip install -r requirements.txt`）并将 `ffmpeg` / `ffprobe` 加入系统 `PATH`，或通过环境变量 `DSH_TIMING_PYTHON` 指定 Python 3 解释器路径。
+- 常规 **MP3 / WAV / FLAC / OGG** 无需安装 `ffmpeg`，首次运行会自动在 `~/.dsh/cache/dsh-timing-venv` 创建私有 Python 环境并安装 `numpy`、`scipy`、`miniaudio`；仅分析 `m4a` / `aac` / `opus` / `wma` 等冷门格式时才需要系统安装 `ffmpeg` / `ffprobe`。
+- 若自动环境配置失败或在 Windows 11 遇到 Python 3.15 拦截 `scipy`，提醒用户安装 Python 3.12 并通过环境变量 `DSH_TIMING_PYTHON` 指定解释器路径。
