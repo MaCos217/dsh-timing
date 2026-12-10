@@ -19,7 +19,7 @@ const VENV_PYTHON = process.platform === 'win32'
 const DEPS_CHECK_CODE = 'import numpy, scipy, miniaudio'
 const PY3_CHECK_CODE = 'import sys; assert sys.version_info >= (3, 9)'
 const CHECK_TIMEOUT_MS = 15_000
-const VENV_CREATE_TIMEOUT_MS = 90_000
+const VENV_CREATE_TIMEOUT_MS = 300_000
 const PIP_INSTALL_TIMEOUT_MS = 300_000
 
 const DEFAULT_TIMING_SKILL = {
@@ -131,7 +131,7 @@ async function probePython(bin, prefix, code) {
 
 let ensureVenvPromise = null
 
-async function bootstrapPrivateVenv(baseBin, basePrefix) {
+async function bootstrapPrivateVenv(baseBin, basePrefix, { isCustomBase = false } = {}) {
   mkdirSync(path.dirname(VENV_DIR), { recursive: true })
 
   let needCreate = !existsSync(VENV_PYTHON)
@@ -143,7 +143,10 @@ async function bootstrapPrivateVenv(baseBin, basePrefix) {
     }
   }
 
+  const baseDesc = [baseBin, ...basePrefix].join(' ')
+
   if (needCreate) {
+    console.error(`[dsh-timing] 正在使用 ${baseDesc} 创建私有虚拟环境：${VENV_DIR} ...`)
     try {
       await execFileAsync(baseBin, [...basePrefix, '-m', 'venv', VENV_DIR], {
         cwd: __dirname,
@@ -152,13 +155,14 @@ async function bootstrapPrivateVenv(baseBin, basePrefix) {
       })
     } catch (err) {
       rmSync(VENV_DIR, { recursive: true, force: true })
-      throw new Error(
-        `自动创建私有虚拟环境失败（${VENV_DIR}）：${formatExecError(err)}\n` +
-        `请确认本机已安装完整版 Python 3（推荐 Python 3.12，包含 venv 模块），或通过环境变量 DSH_TIMING_PYTHON 指定已有 Python 解释器。`
-      )
+      const hint = isCustomBase
+        ? `请确认 DSH_TIMING_PYTHON 指向的解释器包含完整的 venv 模块（推荐 Python 3.12），或先在该解释器中手动执行 pip install -r "${REQUIREMENTS_FILE}"。`
+        : `请确认本机已安装完整版 Python 3（推荐 Python 3.12，包含 venv 模块），或通过环境变量 DSH_TIMING_PYTHON 指定已有 Python 解释器。`
+      throw new Error(`自动创建私有虚拟环境失败（${VENV_DIR}）：${formatExecError(err)}\n${hint}`)
     }
   }
 
+  console.error(`[dsh-timing] 正在安装 Python 依赖（numpy / scipy / miniaudio），首次运行可能需要 1–3 分钟，请稍候...`)
   try {
     await execFileAsync(
       VENV_PYTHON,
@@ -170,26 +174,27 @@ async function bootstrapPrivateVenv(baseBin, basePrefix) {
       },
     )
   } catch (err) {
-    throw new Error(
-      `自动安装 Python 依赖（numpy / scipy / miniaudio）失败：${formatExecError(err)}\n` +
-      `请检查网络连接或手动执行 "${VENV_PYTHON}" -m pip install -r "${REQUIREMENTS_FILE}"，也可设置 DSH_TIMING_PYTHON 指向已装好依赖的 Python。`
-    )
+    const hint = isCustomBase
+      ? `请检查网络连接或手动执行 "${VENV_PYTHON}" -m pip install -r "${REQUIREMENTS_FILE}"。`
+      : `请检查网络连接或手动执行 "${VENV_PYTHON}" -m pip install -r "${REQUIREMENTS_FILE}"，也可设置 DSH_TIMING_PYTHON 指向已装好依赖的 Python。`
+    throw new Error(`自动安装 Python 依赖（numpy / scipy / miniaudio）失败：${formatExecError(err)}\n${hint}`)
   }
 
   const verify = await probePython(VENV_PYTHON, [], DEPS_CHECK_CODE)
   if (!verify.ok) {
-    throw new Error(
-      `私有虚拟环境依赖校验仍未通过：${formatExecError(verify.error)}\n` +
-      `若在 Windows 11 遇到 Smart App Control 拦截 scipy，建议安装 Python 3.12 并设置环境变量 DSH_TIMING_PYTHON。`
-    )
+    const hint = isCustomBase
+      ? `若在 Windows 11 遇到 Smart App Control 拦截 scipy，建议将 DSH_TIMING_PYTHON 切换为 Python 3.12 后重试。`
+      : `若在 Windows 11 遇到 Smart App Control 拦截 scipy，建议安装 Python 3.12 并设置环境变量 DSH_TIMING_PYTHON。`
+    throw new Error(`私有虚拟环境依赖校验仍未通过：${formatExecError(verify.error)}\n${hint}`)
   }
 
+  console.error(`[dsh-timing] 私有 Python 环境已就绪：${VENV_PYTHON}`)
   return [VENV_PYTHON, []]
 }
 
-async function ensurePrivateVenv(baseBin, basePrefix) {
+async function ensurePrivateVenv(baseBin, basePrefix, opts = {}) {
   if (!ensureVenvPromise) {
-    ensureVenvPromise = bootstrapPrivateVenv(baseBin, basePrefix).finally(() => {
+    ensureVenvPromise = bootstrapPrivateVenv(baseBin, basePrefix, opts).finally(() => {
       ensureVenvPromise = null
     })
   }
@@ -200,14 +205,28 @@ async function resolvePythonRuntime() {
   // 1. Explicit user override via environment variable
   const customPython = process.env.DSH_TIMING_PYTHON || process.env.DSH_SONG_ANALYZER_PYTHON
   if (customPython) {
-    const check = await probePython(customPython, [], DEPS_CHECK_CODE)
-    if (check.ok) {
+    const depsCheck = await probePython(customPython, [], DEPS_CHECK_CODE)
+    if (depsCheck.ok) {
       return [customPython, []]
     }
-    throw new Error(
-      `环境变量指定的 Python（${customPython}）缺少依赖或不可用：${formatExecError(check.error)}\n` +
-      `请在该环境中执行 pip install -r "${REQUIREMENTS_FILE}"，或取消该环境变量以启用自动私有环境配置。`
-    )
+
+    const pyCheck = await probePython(customPython, [], PY3_CHECK_CODE)
+    if (!pyCheck.ok) {
+      throw new Error(
+        `环境变量指定的 Python（${customPython}）不可用或版本低于 3.9：${formatExecError(pyCheck.error)}\n` +
+        `请检查该路径是否正确，或更换为可用的 Python 3（推荐 Python 3.12）。`
+      )
+    }
+
+    // Reuse private venv if already healthy, otherwise bootstrap/repair it using customPython as base
+    if (existsSync(VENV_PYTHON)) {
+      const venvCheck = await probePython(VENV_PYTHON, [], DEPS_CHECK_CODE)
+      if (venvCheck.ok) {
+        return [VENV_PYTHON, []]
+      }
+    }
+    console.error(`[dsh-timing] 检测到指定解释器（${customPython}）缺少部分依赖，将以它为基座自动配置私有虚拟环境...`)
+    return ensurePrivateVenv(customPython, [], { isCustomBase: true })
   }
 
   // 2. Private plugin virtual environment (~/.dsh/cache/dsh-timing-venv)

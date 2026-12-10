@@ -15,7 +15,7 @@
 
 - **Node.js** `>= 22`（DeepSeek Harness 运行环境）
 - **Python 3**（`>= 3.9`，Windows 推荐 Python 3.12）：
-  - **免手动 `pip install`**：首次运行 `analyze_song` 时，插件会自动在 `~/.dsh/cache/dsh-timing-venv` 创建私有虚拟环境并安装 `requirements.txt`（`numpy`、`scipy`、`miniaudio`），插件升级也不会反复重装。
+  - **免手动 `pip install`**：首次运行 `analyze_song` 时，插件会自动在 `~/.dsh/cache/dsh-timing-venv` 创建私有虚拟环境并安装 `requirements.txt`（`numpy`、`scipy`、`miniaudio`），插件升级也不会反复重装；**首次运行自动配置私有环境可能需要 1–3 分钟**。
 - **ffmpeg / ffprobe（可选）**：
   - **MP3 / WAV / FLAC / OGG 无需安装 ffmpeg**（默认通过 `miniaudio` 直接解码与重采样）。
   - 仅在分析 `m4a` / `aac` / `opus` / `wma` 等冷门格式时，才需要安装 `ffmpeg` / `ffprobe` 并加入系统 `PATH` 作为回退。
