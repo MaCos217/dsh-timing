@@ -1,0 +1,65 @@
+# dsh-timing
+
+面向音游制谱与音频分析的 **DeepSeek Harness (DSH)** 插件（Mapper Edition · Gemini Neon 离线工作台）。零深度学习重依赖，仅需 Python `numpy` + `scipy` 与 `ffmpeg`。
+
+## 核心能力
+
+- **高精度 BPM 与 Offset 测算（V1）**：支持倍比候选对比、首个显著起音偏差与网格精度 `p85`。
+- **变速与红线追踪（V2）**：自动识别恒速 / 阶梯变速 / 渐变速 / 相位重置，生成可直接导入的红线 TimingPoints（支持红线抽稀）。
+- **音游制谱套件（V4）**：拍号与摇摆度（Swing）、1/1–1/6 细分占比、NPS 起音密度、高能爆发段、三连音预警段、骤停（Stop Gimmick）检测、Extratone 脉冲段。
+- **曲风与预览点推荐（V3）**：14 类曲风倾向、曲式能量分段与自动推荐 `PreviewTime`（自动填入 `.osu` 模板）。
+- **离线交互式 HTML 核验台**：Gemini Neon 暗色工业风界面，内置波形缩放/拖拽/悬停读数、同步节拍器、A/B 循环、Tap BPM、三频段参考叠加（底鼓/人声/军鼓），一键导出 **osu! / Phigros (RPE) / Malody (.mc) / StepMania (.sm)** 及空白 `.osu` 模板。
+- **内置 `/timing` 技能**：在 DeepSeek Harness 输入框中直接输入 `/timing <音频路径>` 即可呼出音游制谱分析工作流，自动调用 `analyze_song` 输出制谱参数与离线 HTML 核验台。
+
+## 前置依赖
+
+- **Node.js** `>= 22`（DeepSeek Harness 运行环境）
+- **Python 3** + `numpy` + `scipy`：
+  ```bash
+  pip install -r requirements.txt
+  ```
+- **ffmpeg / ffprobe**（加入系统 `PATH`）
+
+> 如需指定特定 Python 解释器，可设置环境变量 `DSH_TIMING_PYTHON`（同时兼容旧变量 `DSH_SONG_ANALYZER_PYTHON`）。
+
+## 安装到 DeepSeek Harness
+
+### 从 GitHub 安装
+```bash
+dsh plugin --profile web add "github:MacOs217/dsh-timing#main"
+```
+
+### 从 npm 安装（发布后）
+```bash
+dsh plugin --profile web add dsh-timing
+```
+
+### 本地开发挂载
+```bash
+dsh plugin --profile web add link:/绝对路径/dsh-timing
+dsh web --dump-config | grep dsh-timing
+```
+
+安装完成后重启 `dsh web`，即可在输入框中通过 `/timing <音频路径>` 呼出技能，或在对话中直接让 Agent 调用 `analyze_song` 工具分析本地音频。
+
+## 单独作为命令行使用
+
+```bash
+python3 -m song_analyzer /path/to/song.mp3 --html report.html
+```
+
+## 发布到 GitHub 与 npm
+
+```bash
+# 1. 初始化并推送到 GitHub（记得在仓库 Topics 添加 dsh-plugin 和 deepseek-harness）
+git init
+git add .
+git commit -m "feat: initial dsh-timing plugin"
+git branch -M main
+git remote add origin https://github.com/MacOs217/dsh-timing.git
+git push -u origin main
+
+# 2. 发布到 npm（可选）
+npm login
+npm publish --access public
+```

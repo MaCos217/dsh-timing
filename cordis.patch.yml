@@ -1,0 +1,4 @@
+# DeepSeek Harness bundle patch (referenced by package.json#dsh.bundle.patch)
+- insert:
+    - id: dsh-timing
+      name: dsh-timing

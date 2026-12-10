@@ -1,0 +1,36 @@
+---
+name: timing
+description: 音游制谱与音频 Timing 分析技能：调用 analyze_song 工具测算 BPM、Offset、变速红线、拍号/Swing/细分/NPS 与骤停演出点，并生成离线交互式 HTML 核验台。
+whenToUse: 当用户使用 /timing 呼出，或要求分析音频的 BPM、Offset、变速红线、音游制谱 Timing、生成离线 HTML 核验台，或导出 osu! / Phigros (RPE) / Malody / StepMania TimingPoints 时使用。
+---
+
+# /timing — 音游制谱音频分析与 Timing 核验指南
+
+本技能由 `dsh-timing` 插件提供，用于引导 Agent 调用 `analyze_song` 工具完成音频的全维度制谱分析，并交付离线交互式 HTML 核验台。
+
+## 执行步骤
+
+1. **确认目标音频路径**
+   - 优先从用户的 `/timing <音频路径>` 指令或上下文消息中提取音频文件路径（支持 `mp3`、`wav`、`flac`、`ogg`、`m4a`、`opus` 等常见格式）。
+   - 如果用户未提供音频路径，先向用户询问本地音频文件路径（或根据用户要求在当前工作区查找音频文件后再确认）。
+   - 若用户指定了输出目录，将其作为 `output_dir` 传入；否则默认输出到音频同目录。
+
+2. **调用 `analyze_song` 工具**
+   - 立即调用 `analyze_song`，传入 `audio_path`（以及可选的 `output_dir`）。
+   - 工具会自动执行完整分析管线：
+     - **V1 恒速测算**：推荐 BPM、倍比候选对比、精确 Offset、首个显著起音与网格精度 `p85`；
+     - **V2 变速与红线追踪**：自动识别恒速 / 阶梯变速 / 渐变速 / 相位重置，生成分段与红线 TimingPoints；
+     - **V3 曲风与曲式**：主/次曲风倾向、曲式能量分段与 `PreviewTime` 推荐；
+     - **V4 音游制谱套件**：拍号、Swing 摇摆度、1/1–1/6 细分占比、平均/峰值 NPS、高密度爆发段、三连音预警段、骤停（Stop Gimmick）演出点与音频质量体检。
+
+3. **整理并呈现制谱结论**
+   - 直接提炼关键制谱参数，保持清晰易读：
+     - **核心 Timing**：推荐 BPM（或变速区间与红线条数）、Offset (ms)、首个起音位置与 `p85` 精度；
+     - **制谱要点**：拍号与推荐细分网格、Swing 程度、高密度爆发段、三连音预警段、骤停演出点与推荐 `PreviewTime`；
+     - **音频质量提示**：如有削波、高频截止偏低或响度异常，明确提醒制谱师。
+   - **给出导出与核验产物路径**：明确标出生成的离线交互式 HTML 核验台（`*-analysis.html`）和结构化 JSON 报告（`*-analysis.json`）路径。
+   - 提示用户可直接在浏览器打开该 HTML 核验台进行波形缩放、同步节拍器试听、A/B 循环、Tap BPM 复核，以及一键导出 **osu! / Phigros (RPE) / Malody (.mc) / StepMania (.sm)** TimingPoints 与空白 `.osu` 模板。
+
+## 排错说明
+
+- 若 `analyze_song` 提示缺少 Python 依赖或 `ffmpeg`，提醒用户安装 `numpy`、`scipy`（`pip install -r requirements.txt`）并将 `ffmpeg` / `ffprobe` 加入系统 `PATH`，或通过环境变量 `DSH_TIMING_PYTHON` 指定 Python 3 解释器路径。

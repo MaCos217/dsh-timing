@@ -1,0 +1,14 @@
+# V1 Core Dependencies (lightweight, pure CPU)
+numpy>=1.24.0
+scipy>=1.11.0
+
+# System requirement: ffmpeg & ffprobe in PATH
+
+# --- V2 Variable Tempo (Upcoming) ---
+# torch>=2.1.0
+# beat-this
+# ruptures>=1.1.9
+
+# --- V3 Genre / Style / Key (Upcoming) ---
+# essentia-tensorflow
+# laion-clap

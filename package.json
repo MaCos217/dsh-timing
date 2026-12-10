@@ -1,0 +1,58 @@
+{
+  "name": "dsh-timing",
+  "version": "1.0.0",
+  "description": "DeepSeek Harness (dsh) plugin for rhythm-game BPM, offset, variable tempo, subdivision/NPS/stop gimmick detection, and offline interactive HTML workbench generation.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MacOs217/dsh-timing.git"
+  },
+  "homepage": "https://github.com/MacOs217/dsh-timing#readme",
+  "bugs": {
+    "url": "https://github.com/MacOs217/dsh-timing/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "timing",
+    "bpm",
+    "rhythm-game",
+    "osu",
+    "audio-analysis"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "catalog": {
+      "category": "Voice & Audio",
+      "summary": {
+        "en": "Rhythm-game audio analyzer (BPM, offset, variable tempo, NPS/stops) with an offline interactive HTML workbench.",
+        "zh": "音游制谱音频分析与核验插件：BPM/Offset/变速红线/三连音与骤停检测，并生成离线交互式 HTML 工作台。"
+      }
+    }
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "dsh_plugin/",
+    "song_analyzer/",
+    "skills/",
+    "requirements.txt",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-tools": "*"
+  }
+}
