@@ -1,6 +1,6 @@
 {
   "name": "dsh-timing",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "DeepSeek Harness (dsh) plugin for rhythm-game BPM, offset, variable tempo, subdivision/NPS/stop gimmick detection, and offline interactive HTML workbench generation.",
   "type": "module",
   "main": "index.js",

@@ -21,6 +21,8 @@
 - **ffmpeg / ffprobe**（加入系统 `PATH`）
 
 > 如需指定特定 Python 解释器，可设置环境变量 `DSH_TIMING_PYTHON`（同时兼容旧变量 `DSH_SONG_ANALYZER_PYTHON`）。
+>
+> **Windows 11 提示**：若在 Python 3.15 等极新版本遇到 `scipy` 的 `_sigtools` 被 Smart App Control（智能应用控制）拦截报错，建议改用 **Python 3.12** 并设置环境变量 `DSH_TIMING_PYTHON` 指向该解释器。
 
 ## 安装到 DeepSeek Harness
 

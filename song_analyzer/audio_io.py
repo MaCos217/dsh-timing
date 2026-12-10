@@ -64,7 +64,7 @@ def probe_audio(path: str) -> AudioInfo:
         "-of", "json",
         path,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
     meta = json.loads(res.stdout)
 
     streams = meta.get("streams") or []

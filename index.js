@@ -122,7 +122,6 @@ export function apply(ctx) {
       },
       output_dir: {
         type: 'string',
-        required: false,
         description: 'Optional directory to save the generated HTML workbench and JSON report. Defaults to the audio file directory.',
       },
     },
