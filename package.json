@@ -44,8 +44,8 @@
   "files": [
     "index.js",
     "cordis.patch.yml",
-    "dsh_plugin/",
-    "song_analyzer/",
+    "dsh_plugin/*.py",
+    "song_analyzer/*.py",
     "skills/",
     "requirements.txt",
     "README.md",
