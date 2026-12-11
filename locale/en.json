@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Rhythm-Game Timing Analyzer",
+    "description": "Measure BPM, exact offset, variable-tempo redlines, meter/swing/subdivisions/NPS, and stop gimmicks with an offline interactive HTML workbench (osu! / Phigros RPE / Malody / StepMania)."
+  }
+}

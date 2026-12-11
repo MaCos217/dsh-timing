@@ -16,7 +16,8 @@ whenToUse: 当用户使用 /timing 呼出，或要求分析音频的 BPM、Offse
    - 若用户指定了输出目录，将其作为 `output_dir` 传入；否则默认输出到音频同目录。
 
 2. **调用 `analyze_song` 工具**
-   - 立即调用 `analyze_song`，传入 `audio_path`（以及可选的 `output_dir`）。
+   - **首次运行提示**：如果这是用户首次运行本插件（或尚未建立私有 Python 环境），在调用 `analyze_song` 前先简短告知用户：「首次运行会自动配置私有 Python 环境（自动选择最快镜像源，约需 15–30 秒）」，避免等待期间误以为卡死。
+   - 随后立即调用 `analyze_song`，传入 `audio_path`（以及可选的 `output_dir`）。
    - 工具会自动执行完整分析管线：
      - **V1 恒速测算**：推荐 BPM、倍比候选对比、精确 Offset、首个显著起音与网格精度 `p85`；
      - **V2 变速与红线追踪**：自动识别恒速 / 阶梯变速 / 渐变速 / 相位重置，生成分段与红线 TimingPoints；

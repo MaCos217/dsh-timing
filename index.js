@@ -17,10 +17,17 @@ const VENV_PYTHON = process.platform === 'win32'
   : path.join(VENV_DIR, 'bin', 'python')
 
 const DEPS_CHECK_CODE = 'import numpy, scipy, miniaudio'
-const PY3_CHECK_CODE = 'import sys; assert sys.version_info >= (3, 9)'
+const PY3_INFO_CODE = 'import os, sys; assert sys.version_info >= (3, 9); print(os.path.realpath(sys.executable))'
 const CHECK_TIMEOUT_MS = 15_000
 const VENV_CREATE_TIMEOUT_MS = 300_000
 const PIP_INSTALL_TIMEOUT_MS = 300_000
+const MIRROR_PROBE_TIMEOUT_MS = 1_500
+
+const PIP_MIRROR_CANDIDATES = [
+  'https://pypi.tuna.tsinghua.edu.cn/simple',
+  'https://mirrors.aliyun.com/pypi/simple',
+  'https://pypi.org/simple',
+]
 
 const DEFAULT_TIMING_SKILL = {
   name: 'timing',
@@ -105,6 +112,8 @@ function getSystemPythonCandidates() {
       ['py', ['-3.12']],
       ['py', ['-3.11']],
       ['py', ['-3.13']],
+      ['py', ['-3.10']],
+      ['py', ['-3.14']],
       ['py', ['-3']],
       ['python', []],
       ['python3', []],
@@ -118,83 +127,149 @@ function getSystemPythonCandidates() {
 
 async function probePython(bin, prefix, code) {
   try {
-    await execFileAsync(bin, [...prefix, '-c', code], {
+    const { stdout } = await execFileAsync(bin, [...prefix, '-c', code], {
       cwd: __dirname,
       timeout: CHECK_TIMEOUT_MS,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
     })
-    return { ok: true, error: null }
+    return { ok: true, stdout: String(stdout || '').trim(), error: null }
   } catch (err) {
-    return { ok: false, error: err }
+    return { ok: false, stdout: '', error: err }
+  }
+}
+
+async function pickFastestPipIndex() {
+  const manual = process.env.DSH_TIMING_PIP_INDEX && process.env.DSH_TIMING_PIP_INDEX.trim()
+  if (manual) {
+    console.error(`[dsh-timing] 使用环境变量 DSH_TIMING_PIP_INDEX 指定的 PyPI 源：${manual}`)
+    return manual
+  }
+
+  const probes = PIP_MIRROR_CANDIDATES.map(async (url) => {
+    const res = await fetch(url, {
+      method: 'HEAD',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(MIRROR_PROBE_TIMEOUT_MS),
+    })
+    if (res.status >= 500) {
+      throw new Error(`HTTP ${res.status}`)
+    }
+    return url
+  })
+
+  try {
+    const fastest = await Promise.any(probes)
+    console.error(`[dsh-timing] 已选择最快 PyPI 镜像源：${fastest}`)
+    return fastest
+  } catch {
+    const fallback = PIP_MIRROR_CANDIDATES[PIP_MIRROR_CANDIDATES.length - 1]
+    console.error(`[dsh-timing] 镜像源测速超时，回退默认 PyPI 源：${fallback}`)
+    return fallback
+  }
+}
+
+function cleanVenvDir() {
+  try {
+    rmSync(VENV_DIR, { recursive: true, force: true })
+  } catch {
+    // ignore cleanup error
   }
 }
 
 let ensureVenvPromise = null
 
-async function bootstrapPrivateVenv(baseBin, basePrefix, { isCustomBase = false } = {}) {
+async function bootstrapPrivateVenv(candidates, { isCustomBase = false } = {}) {
   mkdirSync(path.dirname(VENV_DIR), { recursive: true })
+  const pipIndex = await pickFastestPipIndex()
+  const failures = []
 
-  let needCreate = !existsSync(VENV_PYTHON)
-  if (!needCreate) {
-    const pipCheck = await probePython(VENV_PYTHON, [], 'import pip')
-    if (!pipCheck.ok) {
-      rmSync(VENV_DIR, { recursive: true, force: true })
-      needCreate = true
+  for (let i = 0; i < candidates.length; i++) {
+    const [baseBin, basePrefix] = candidates[i]
+    const baseDesc = [baseBin, ...basePrefix].join(' ')
+
+    // On retry with another Python candidate, always start from a clean venv
+    if (i > 0) {
+      cleanVenvDir()
     }
-  }
 
-  const baseDesc = [baseBin, ...basePrefix].join(' ')
+    let needCreate = !existsSync(VENV_PYTHON)
+    if (!needCreate) {
+      const pipCheck = await probePython(VENV_PYTHON, [], 'import pip')
+      if (!pipCheck.ok) {
+        cleanVenvDir()
+        needCreate = true
+      }
+    }
 
-  if (needCreate) {
-    console.error(`[dsh-timing] 正在使用 ${baseDesc} 创建私有虚拟环境：${VENV_DIR} ...`)
+    if (needCreate) {
+      console.error(`[dsh-timing] 正在使用 ${baseDesc} 创建私有虚拟环境：${VENV_DIR} ...`)
+      try {
+        await execFileAsync(baseBin, [...basePrefix, '-m', 'venv', VENV_DIR], {
+          cwd: __dirname,
+          timeout: VENV_CREATE_TIMEOUT_MS,
+          env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+        })
+      } catch (err) {
+        const msg = formatExecError(err)
+        failures.push(`${baseDesc} (创建 venv 失败): ${msg}`)
+        console.error(`[dsh-timing] ${baseDesc} 创建 venv 失败，清理并尝试下一个 Python 候选...`)
+        cleanVenvDir()
+        continue
+      }
+    }
+
+    console.error(`[dsh-timing] 正在安装预编译 Python 依赖（numpy / scipy / miniaudio，源：${pipIndex}），约需 15–30 秒，请稍候...`)
     try {
-      await execFileAsync(baseBin, [...basePrefix, '-m', 'venv', VENV_DIR], {
-        cwd: __dirname,
-        timeout: VENV_CREATE_TIMEOUT_MS,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-      })
+      await execFileAsync(
+        VENV_PYTHON,
+        [
+          '-m',
+          'pip',
+          'install',
+          '--disable-pip-version-check',
+          '--only-binary=:all:',
+          '-i',
+          pipIndex,
+          '-r',
+          REQUIREMENTS_FILE,
+        ],
+        {
+          cwd: __dirname,
+          timeout: PIP_INSTALL_TIMEOUT_MS,
+          env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+        },
+      )
     } catch (err) {
-      rmSync(VENV_DIR, { recursive: true, force: true })
-      const hint = isCustomBase
-        ? `请确认 DSH_TIMING_PYTHON 指向的解释器包含完整的 venv 模块（推荐 Python 3.12），或先在该解释器中手动执行 pip install -r "${REQUIREMENTS_FILE}"。`
-        : `请确认本机已安装完整版 Python 3（推荐 Python 3.12，包含 venv 模块），或通过环境变量 DSH_TIMING_PYTHON 指定已有 Python 解释器。`
-      throw new Error(`自动创建私有虚拟环境失败（${VENV_DIR}）：${formatExecError(err)}\n${hint}`)
+      const msg = formatExecError(err)
+      failures.push(`${baseDesc} (pip 安装 wheel 失败): ${msg}`)
+      console.error(`[dsh-timing] ${baseDesc} 安装预编译 wheel 失败（可能该 Python 版本暂无成熟 wheel），已清理半成品 venv 并尝试下一个候选...`)
+      cleanVenvDir()
+      continue
     }
+
+    const verify = await probePython(VENV_PYTHON, [], DEPS_CHECK_CODE)
+    if (!verify.ok) {
+      const msg = formatExecError(verify.error)
+      failures.push(`${baseDesc} (依赖导入校验失败): ${msg}`)
+      console.error(`[dsh-timing] ${baseDesc} 依赖导入校验未通过，已清理半成品 venv 并尝试下一个候选...`)
+      cleanVenvDir()
+      continue
+    }
+
+    console.error(`[dsh-timing] 私有 Python 环境已就绪（基座：${baseDesc}）：${VENV_PYTHON}`)
+    return [VENV_PYTHON, []]
   }
 
-  console.error(`[dsh-timing] 正在安装 Python 依赖（numpy / scipy / miniaudio），首次运行可能需要 1–3 分钟，请稍候...`)
-  try {
-    await execFileAsync(
-      VENV_PYTHON,
-      ['-m', 'pip', 'install', '--disable-pip-version-check', '-r', REQUIREMENTS_FILE],
-      {
-        cwd: __dirname,
-        timeout: PIP_INSTALL_TIMEOUT_MS,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-      },
-    )
-  } catch (err) {
-    const hint = isCustomBase
-      ? `请检查网络连接或手动执行 "${VENV_PYTHON}" -m pip install -r "${REQUIREMENTS_FILE}"。`
-      : `请检查网络连接或手动执行 "${VENV_PYTHON}" -m pip install -r "${REQUIREMENTS_FILE}"，也可设置 DSH_TIMING_PYTHON 指向已装好依赖的 Python。`
-    throw new Error(`自动安装 Python 依赖（numpy / scipy / miniaudio）失败：${formatExecError(err)}\n${hint}`)
-  }
-
-  const verify = await probePython(VENV_PYTHON, [], DEPS_CHECK_CODE)
-  if (!verify.ok) {
-    const hint = isCustomBase
-      ? `若在 Windows 11 遇到 Smart App Control 拦截 scipy，建议将 DSH_TIMING_PYTHON 切换为 Python 3.12 后重试。`
-      : `若在 Windows 11 遇到 Smart App Control 拦截 scipy，建议安装 Python 3.12 并设置环境变量 DSH_TIMING_PYTHON。`
-    throw new Error(`私有虚拟环境依赖校验仍未通过：${formatExecError(verify.error)}\n${hint}`)
-  }
-
-  console.error(`[dsh-timing] 私有 Python 环境已就绪：${VENV_PYTHON}`)
-  return [VENV_PYTHON, []]
+  const summary = failures.join('\n- ')
+  const hint = isCustomBase
+    ? `请确认 DSH_TIMING_PYTHON 指向的 Python 版本有可用预编译 wheel（推荐 Python 3.12），或检查网络 / 设置 DSH_TIMING_PIP_INDEX 指定可用 PyPI 镜像源。`
+    : `建议安装带成熟预编译 wheel 的 Python 3.12（Windows 推荐），或通过环境变量 DSH_TIMING_PYTHON 指定解释器、DSH_TIMING_PIP_INDEX 指定镜像源。`
+  throw new Error(`自动配置私有 Python 环境失败（已尝试 ${candidates.length} 个解释器）：\n- ${summary}\n${hint}`)
 }
 
-async function ensurePrivateVenv(baseBin, basePrefix, opts = {}) {
+async function ensurePrivateVenv(candidates, opts = {}) {
   if (!ensureVenvPromise) {
-    ensureVenvPromise = bootstrapPrivateVenv(baseBin, basePrefix, opts).finally(() => {
+    ensureVenvPromise = bootstrapPrivateVenv(candidates, opts).finally(() => {
       ensureVenvPromise = null
     })
   }
@@ -210,7 +285,7 @@ async function resolvePythonRuntime() {
       return [customPython, []]
     }
 
-    const pyCheck = await probePython(customPython, [], PY3_CHECK_CODE)
+    const pyCheck = await probePython(customPython, [], PY3_INFO_CODE)
     if (!pyCheck.ok) {
       throw new Error(
         `环境变量指定的 Python（${customPython}）不可用或版本低于 3.9：${formatExecError(pyCheck.error)}\n` +
@@ -218,7 +293,6 @@ async function resolvePythonRuntime() {
       )
     }
 
-    // Reuse private venv if already healthy, otherwise bootstrap/repair it using customPython as base
     if (existsSync(VENV_PYTHON)) {
       const venvCheck = await probePython(VENV_PYTHON, [], DEPS_CHECK_CODE)
       if (venvCheck.ok) {
@@ -226,7 +300,7 @@ async function resolvePythonRuntime() {
       }
     }
     console.error(`[dsh-timing] 检测到指定解释器（${customPython}）缺少部分依赖，将以它为基座自动配置私有虚拟环境...`)
-    return ensurePrivateVenv(customPython, [], { isCustomBase: true })
+    return ensurePrivateVenv([[customPython, []]], { isCustomBase: true })
   }
 
   // 2. Private plugin virtual environment (~/.dsh/cache/dsh-timing-venv)
@@ -237,28 +311,32 @@ async function resolvePythonRuntime() {
     }
   }
 
-  // 3. System Python candidates (prefer 3.12 / 3.11 / 3.13 on Windows to avoid 3.15 Smart App Control issues)
-  let basePython = null
+  // 3. System Python candidates (prefer stable versions with mature prebuilt scipy wheels)
+  const usableCandidates = []
+  const seenExecutables = new Set()
   for (const [bin, prefix] of getSystemPythonCandidates()) {
-    const pyCheck = await probePython(bin, prefix, PY3_CHECK_CODE)
+    const pyCheck = await probePython(bin, prefix, PY3_INFO_CODE)
     if (!pyCheck.ok) continue
-    if (!basePython) {
-      basePython = [bin, prefix]
-    }
+
+    const exeKey = (pyCheck.stdout || `${bin}:${prefix.join(' ')}`).toLowerCase()
+    if (seenExecutables.has(exeKey)) continue
+    seenExecutables.add(exeKey)
+
     const depsCheck = await probePython(bin, prefix, DEPS_CHECK_CODE)
     if (depsCheck.ok) {
       return [bin, prefix]
     }
+    usableCandidates.push([bin, prefix])
   }
 
-  if (!basePython) {
+  if (usableCandidates.length === 0) {
     throw new Error(
       '未找到可用的 Python 3（>= 3.9）运行环境。请安装 Python 3（Windows 推荐 Python 3.12）并加入系统 PATH，或设置环境变量 DSH_TIMING_PYTHON。'
     )
   }
 
-  // 4. Auto-heal: create private venv and install requirements.txt automatically
-  return ensurePrivateVenv(basePython[0], basePython[1])
+  // 4. Auto-heal: create private venv with prebuilt wheels, automatically falling back across Python candidates
+  return ensurePrivateVenv(usableCandidates)
 }
 
 async function runPythonWrapper(audioPath, outputDir) {
@@ -274,7 +352,7 @@ export function apply(ctx) {
   ctx.tools.register(defineTool({
     name: 'analyze_song',
     description:
-      'Analyze an audio file for rhythm-game mapping and music production: steady BPM, exact offset, variable tempo timing points, meter/swing/subdivision, NPS bursts, triplet & stop gimmicks, genre & PreviewTime recommendation, and generate a self-contained offline interactive HTML workbench.',
+      'Analyze an audio file for rhythm-game mapping and music production: steady BPM, exact offset, variable tempo timing points, meter/swing/subdivision, NPS bursts, triplet & stop gimmicks, genre & PreviewTime recommendation, and generate a self-contained offline interactive HTML workbench. If this is the user\'s first time running the plugin, briefly tell them before calling this tool that first run will auto-configure a private Python environment using the fastest PyPI mirror (about 15–30 seconds).',
     parameters: {
       audio_path: {
         type: 'string',
@@ -312,7 +390,7 @@ export function apply(ctx) {
         const detail = formatExecError(err)
         throw new Error(
           `[dsh-timing] 分析失败：${detail}\n` +
-          `提示：常规 MP3/WAV/FLAC/OGG 无需安装 ffmpeg，首次运行会自动配置私有 Python 环境（${VENV_DIR}）；如需指定自定义解释器可设置环境变量 DSH_TIMING_PYTHON。`
+          `提示：常规 MP3/WAV/FLAC/OGG 无需安装 ffmpeg，首次运行会自动配置私有 Python 环境（${VENV_DIR}）；如需指定自定义解释器可设置环境变量 DSH_TIMING_PYTHON，如需指定镜像源可设置 DSH_TIMING_PIP_INDEX。`
         )
       }
     },
