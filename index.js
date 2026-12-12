@@ -32,9 +32,9 @@ const PIP_MIRROR_CANDIDATES = [
 const DEFAULT_TIMING_SKILL = {
   name: 'timing',
   description:
-    '音游制谱与音频 Timing 分析技能：调用 analyze_song 工具测算 BPM、Offset、变速红线、拍号/Swing/细分/NPS 与骤停演出点，并生成离线交互式 HTML 核验台。',
+    '音游制谱与音频 Timing 分析技能：常规曲目调用 analyze_song，超高速曲（200–3000 BPM Speedcore/Extratone/混合整活曲）调用 analyze_high_bpm，测算 BPM、Offset、变速红线并生成离线交互式 HTML 核验台。',
   whenToUse:
-    '当用户使用 /timing 呼出，或要求分析音频 BPM、Offset、变速红线、音游制谱 Timing、生成离线 HTML 核验台时使用。',
+    '当用户使用 /timing 呼出，或要求分析音频 BPM、Offset、变速红线、超高速 Speedcore/Extratone 测速、音游制谱 Timing、生成离线 HTML 核验台时使用。',
   content: '',
 }
 
@@ -339,9 +339,21 @@ async function resolvePythonRuntime() {
   return ensurePrivateVenv(usableCandidates)
 }
 
-async function runPythonWrapper(audioPath, outputDir) {
+async function runPythonWrapper(audioPath, outputDir, { highBpm = false, minBpm, maxBpm } = {}) {
   const [bin, prefix] = await resolvePythonRuntime()
-  const scriptArgs = outputDir ? [WRAPPER_SCRIPT, audioPath, outputDir] : [WRAPPER_SCRIPT, audioPath]
+  const scriptArgs = [WRAPPER_SCRIPT, audioPath]
+  if (outputDir) {
+    scriptArgs.push(outputDir)
+  }
+  if (highBpm) {
+    scriptArgs.push('--high-bpm')
+    if (minBpm !== undefined && minBpm !== null) {
+      scriptArgs.push('--min-bpm', String(minBpm))
+    }
+    if (maxBpm !== undefined && maxBpm !== null) {
+      scriptArgs.push('--max-bpm', String(maxBpm))
+    }
+  }
   return execFileAsync(bin, [...prefix, ...scriptArgs], {
     cwd: __dirname,
     env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
@@ -390,6 +402,67 @@ export function apply(ctx) {
         const detail = formatExecError(err)
         throw new Error(
           `[dsh-timing] 分析失败：${detail}\n` +
+          `提示：常规 MP3/WAV/FLAC/OGG 无需安装 ffmpeg，首次运行会自动配置私有 Python 环境（${VENV_DIR}）；如需指定自定义解释器可设置环境变量 DSH_TIMING_PYTHON，如需指定镜像源可设置 DSH_TIMING_PIP_INDEX。`
+        )
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'analyze_high_bpm',
+    description:
+      'Dedicated high-BPM audio analyzer (200–3000 BPM) for Speedcore, Splittercore, Extratone, and hybrid gimmick tracks (e.g. Hello (BPM) 2024). Uses 44.1kHz sub-millisecond envelope modulation spectrum + phase-folding offset estimation, fuses high-confidence >=300 BPM segments into regular V2 segments, exports osu!/Phigros RPE/Malody/StepMania timing points, and generates an offline interactive HTML workbench. If this is the user\'s first time running the plugin, briefly tell them before calling this tool that first run will auto-configure a private Python environment using the fastest PyPI mirror (about 15–30 seconds).',
+    parameters: {
+      audio_path: {
+        type: 'string',
+        required: true,
+        description: 'Absolute or workspace-relative path to the audio file (mp3, wav, flac, ogg, m4a, etc.).',
+      },
+      output_dir: {
+        type: 'string',
+        description: 'Optional directory to save the generated HTML workbench and JSON report. Defaults to the audio file directory.',
+      },
+      min_bpm: {
+        type: 'number',
+        description: 'Optional minimum BPM search bound for the high-BPM engine. Defaults to 200.',
+      },
+      max_bpm: {
+        type: 'number',
+        description: 'Optional maximum BPM search bound for the high-BPM engine. Defaults to 3000.',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args) {
+      const audioPath = path.resolve(args.audio_path)
+      try {
+        accessSync(audioPath, constants.R_OK)
+      } catch {
+        throw new Error(`Audio file not found or unreadable: ${audioPath}`)
+      }
+      const outputDir = args.output_dir ? path.resolve(args.output_dir) : undefined
+      const minBpm = args.min_bpm !== undefined ? Number(args.min_bpm) : undefined
+      const maxBpm = args.max_bpm !== undefined ? Number(args.max_bpm) : undefined
+
+      try {
+        const { stdout } = await runPythonWrapper(audioPath, outputDir, {
+          highBpm: true,
+          minBpm: Number.isFinite(minBpm) ? minBpm : undefined,
+          maxBpm: Number.isFinite(maxBpm) ? maxBpm : undefined,
+        })
+        const parsed = JSON.parse(stdout)
+        return [
+          parsed.summary_markdown,
+          '',
+          `离线交互式核验台 HTML: ${parsed.html_report_path}`,
+          `结构化数据 JSON: ${parsed.json_report_path}`,
+        ].join('\n')
+      } catch (err) {
+        const detail = formatExecError(err)
+        throw new Error(
+          `[dsh-timing] 高速 BPM 分析失败：${detail}\n` +
           `提示：常规 MP3/WAV/FLAC/OGG 无需安装 ffmpeg，首次运行会自动配置私有 Python 环境（${VENV_DIR}）；如需指定自定义解释器可设置环境变量 DSH_TIMING_PYTHON，如需指定镜像源可设置 DSH_TIMING_PIP_INDEX。`
         )
       }

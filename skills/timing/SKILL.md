@@ -1,12 +1,22 @@
 ---
 name: timing
-description: 音游制谱与音频 Timing 分析技能：调用 analyze_song 工具测算 BPM、Offset、变速红线、拍号/Swing/细分/NPS 与骤停演出点，并生成离线交互式 HTML 核验台。
-whenToUse: 当用户使用 /timing 呼出，或要求分析音频的 BPM、Offset、变速红线、音游制谱 Timing、生成离线 HTML 核验台，或导出 osu! / Phigros (RPE) / Malody / StepMania TimingPoints 时使用。
+description: 音游制谱与音频 Timing 分析技能：常规曲目调用 analyze_song，超高速曲（200–3000 BPM Speedcore / Splittercore / Extratone / 混合整活曲）调用 analyze_high_bpm，测算 BPM、Offset、变速红线、拍号/Swing/细分/NPS 与骤停演出点，并生成离线交互式 HTML 核验台。
+whenToUse: 当用户使用 /timing 呼出，或要求分析音频的 BPM、Offset、变速红线、超高速 Speedcore/Extratone 测速、音游制谱 Timing、生成离线 HTML 核验台，或导出 osu! / Phigros (RPE) / Malody / StepMania TimingPoints 时使用。
 ---
 
 # /timing — 音游制谱音频分析与 Timing 核验指南
 
-本技能由 `dsh-timing` 插件提供，用于引导 Agent 调用 `analyze_song` 工具完成音频的全维度制谱分析，并交付离线交互式 HTML 核验台。
+本技能由 `dsh-timing` 插件提供，包含两个互补工具：
+- **`analyze_song`**：面向常规曲目（约 65–320 BPM）的全维度制谱分析引擎。
+- **`analyze_high_bpm`**：面向 **200–3000 BPM** 超高速曲（Speedcore / Splittercore / Extratone / *Hello (BPM) 2024* 类混合整活曲）的专用亚毫秒调制谱测速与混合融合引擎。
+
+## 工具路由指引
+
+- **常规曲目**：默认调用 `analyze_song`。
+- **超高速 / 混合整活曲**：满足以下任意条件时，调用 `analyze_high_bpm`（可选传入 `min_bpm`、`max_bpm`，默认 `200`–`3000`）：
+  1. 用户明确提到超高速曲、Speedcore、Splittercore、Extratone 或 BPM > 300；
+  2. 曲名或文件名包含超高 BPM 提示（如 `2024`、`1000 BPM`、`Extratone` 等）；
+  3. 常规 `analyze_song` 报告检测到强 Extratone 脉冲预警，需要生成真实高速段 BPM 与红线时。
 
 ## 执行步骤
 
@@ -15,12 +25,14 @@ whenToUse: 当用户使用 /timing 呼出，或要求分析音频的 BPM、Offse
    - 如果用户未提供音频路径，先向用户询问本地音频文件路径（或根据用户要求在当前工作区查找音频文件后再确认）。
    - 若用户指定了输出目录，将其作为 `output_dir` 传入；否则默认输出到音频同目录。
 
-2. **调用 `analyze_song` 工具**
-   - **首次运行提示**：如果这是用户首次运行本插件（或尚未建立私有 Python 环境），在调用 `analyze_song` 前先简短告知用户：「首次运行会自动配置私有 Python 环境（自动选择最快镜像源，约需 15–30 秒）」，避免等待期间误以为卡死。
-   - 随后立即调用 `analyze_song`，传入 `audio_path`（以及可选的 `output_dir`）。
-   - 工具会自动执行完整分析管线：
+2. **按路由调用 `analyze_song` 或 `analyze_high_bpm`**
+   - **首次运行提示**：如果这是用户首次运行本插件（或尚未建立私有 Python 环境），在调用工具前先简短告知用户：「首次运行会自动配置私有 Python 环境（自动选择最快镜像源，约需 15–30 秒）」，避免等待期间误以为卡死。
+   - 随后立即调用对应工具：
+     - 常规曲目：调用 `analyze_song`，传入 `audio_path`（以及可选的 `output_dir`）。
+     - 超高速 / 混合曲：调用 `analyze_high_bpm`，传入 `audio_path`（以及可选的 `output_dir`、`min_bpm`、`max_bpm`）。工具会以 44.1kHz 亚毫秒包络测算 200–3000 BPM 高速段及精确毫秒 Offset，保留常规 V2 分段作为基底并将高置信度 ≥300 BPM 高速段精确融合进去。
+   - 完整分析管线输出：
      - **V1 恒速测算**：推荐 BPM、倍比候选对比、精确 Offset、首个显著起音与网格精度 `p85`；
-     - **V2 变速与红线追踪**：自动识别恒速 / 阶梯变速 / 渐变速 / 相位重置，生成分段与红线 TimingPoints；
+     - **V2 变速与红线追踪 / 高速混合融合**：自动识别恒速 / 阶梯变速 / 渐变速 / 相位重置 / 超高速融合段，生成分段与红线 TimingPoints；
      - **V3 曲风与曲式**：主/次曲风倾向、曲式能量分段与 `PreviewTime` 推荐；
      - **V4 音游制谱套件**：拍号、Swing 摇摆度、1/1–1/6 细分占比、平均/峰值 NPS、高密度爆发段、三连音预警段、骤停（Stop Gimmick）演出点与音频质量体检。
 

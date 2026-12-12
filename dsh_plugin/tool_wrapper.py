@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -10,36 +11,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from song_analyzer.cli import run_analysis, format_markdown_summary
+from song_analyzer.cli import run_analysis, run_high_bpm_analysis, format_markdown_summary
 
 
-def dsh_analyze_song(
-    audio_path: str,
-    output_dir: str | None = None,
-    enable_v2: bool = True,
-    enable_v3: bool = True,
-    enable_v4: bool = True,
-) -> dict:
-    """
-    DSH tool handler: runs V1 steady BPM + V2 variable tempo + V3 style/key/structure + V4 rhythm-game suite,
-    generates a self-contained offline HTML workbench, and returns structured metrics + Markdown summary.
-    """
-    out_dir = output_dir or os.path.dirname(os.path.abspath(audio_path))
-    os.makedirs(out_dir, exist_ok=True)
-    stem = os.path.splitext(os.path.basename(audio_path))[0]
-    html_path = os.path.join(out_dir, f"{stem}-analysis.html")
-    json_path = os.path.join(out_dir, f"{stem}-analysis.json")
-
-    v1, v2, v3, v4, quality, _, _ = run_analysis(
-        audio_path,
-        html_out=html_path,
-        json_out=json_path,
-        enable_v2=enable_v2,
-        enable_v3=enable_v3,
-        enable_v4=enable_v4,
-    )
-    summary_md = format_markdown_summary(v1, v2=v2, v3=v3, v4=v4, quality=quality, html_path=html_path)
-
+def _build_metrics(v1, v2, v3, v4, quality, high_res=None) -> dict:
     metrics = {
         "is_variable_tempo": bool(v2 and v2.is_variable),
         "tempo_mode": v2.tempo_mode if v2 else v1.verdict,
@@ -58,6 +33,17 @@ def dsh_analyze_song(
                 "tracked_beats": len(v2.beat_times_sec),
                 "timing_point_count": len(v2.timing_points),
                 "ramp_r2": v2.ramp_model.r2 if v2.ramp_model else None,
+            }
+        )
+    if high_res is not None:
+        metrics.update(
+            {
+                "high_bpm_mode": True,
+                "high_bpm_min": high_res.min_bpm,
+                "high_bpm_max": high_res.max_bpm,
+                "high_bpm_peak": high_res.peak_bpm,
+                "high_bpm_dominant": high_res.dominant_bpm,
+                "high_bpm_segment_count": len(high_res.segments),
             }
         )
     if v3:
@@ -89,6 +75,72 @@ def dsh_analyze_song(
             "sample_peak_dbfs": quality.sample_peak_dbfs,
             "clipping_pct": quality.clipping_pct,
         })
+    return metrics
+
+
+def dsh_analyze_song(
+    audio_path: str,
+    output_dir: str | None = None,
+    enable_v2: bool = True,
+    enable_v3: bool = True,
+    enable_v4: bool = True,
+) -> dict:
+    """
+    DSH tool handler: runs V1 steady BPM + V2 variable tempo + V3 style/key/structure + V4 rhythm-game suite,
+    generates a self-contained offline HTML workbench, and returns structured metrics + Markdown summary.
+    """
+    out_dir = output_dir or os.path.dirname(os.path.abspath(audio_path))
+    os.makedirs(out_dir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(audio_path))[0]
+    html_path = os.path.join(out_dir, f"{stem}-analysis.html")
+    json_path = os.path.join(out_dir, f"{stem}-analysis.json")
+
+    v1, v2, v3, v4, quality, _, _ = run_analysis(
+        audio_path,
+        html_out=html_path,
+        json_out=json_path,
+        enable_v2=enable_v2,
+        enable_v3=enable_v3,
+        enable_v4=enable_v4,
+    )
+    summary_md = format_markdown_summary(v1, v2=v2, v3=v3, v4=v4, quality=quality, html_path=html_path)
+    metrics = _build_metrics(v1, v2, v3, v4, quality)
+
+    return {
+        "ok": True,
+        "summary_markdown": summary_md,
+        "html_report_path": html_path,
+        "json_report_path": json_path,
+        "metrics": metrics,
+    }
+
+
+def dsh_analyze_high_bpm(
+    audio_path: str,
+    output_dir: str | None = None,
+    min_bpm: float = 200.0,
+    max_bpm: float = 3000.0,
+) -> dict:
+    """
+    DSH tool handler for 200–3000 BPM Speedcore / Splittercore / Extratone / Hybrid tracks.
+    Fuses high-confidence >= 300 BPM segments into the regular V2 base, exports all 4 rhythm-game
+    formats + offline HTML workbench, and returns the exact same JSON structure as dsh_analyze_song.
+    """
+    out_dir = output_dir or os.path.dirname(os.path.abspath(audio_path))
+    os.makedirs(out_dir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(audio_path))[0]
+    html_path = os.path.join(out_dir, f"{stem}-highbpm-analysis.html")
+    json_path = os.path.join(out_dir, f"{stem}-highbpm-analysis.json")
+
+    v1, v2, v3, v4, quality, high_res, _, _ = run_high_bpm_analysis(
+        audio_path,
+        html_out=html_path,
+        json_out=json_path,
+        min_bpm=min_bpm,
+        max_bpm=max_bpm,
+    )
+    summary_md = format_markdown_summary(v1, v2=v2, v3=v3, v4=v4, quality=quality, html_path=html_path)
+    metrics = _build_metrics(v1, v2, v3, v4, quality, high_res=high_res)
 
     return {
         "ok": True,
@@ -100,10 +152,21 @@ def dsh_analyze_song(
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python tool_wrapper.py <audio_path> [output_dir]", file=sys.stderr)
-        sys.exit(1)
-    audio = sys.argv[1]
-    out_d = sys.argv[2] if len(sys.argv) > 2 else None
-    payload = dsh_analyze_song(audio, out_d)
+    parser = argparse.ArgumentParser(description="DSH Tool Wrapper for Song Analyzer")
+    parser.add_argument("audio_path", help="Audio file path")
+    parser.add_argument("output_dir", nargs="?", default=None, help="Optional output directory")
+    parser.add_argument("--high-bpm", action="store_true", help="Use 200–3000 BPM high-BPM engine")
+    parser.add_argument("--min-bpm", type=float, default=200.0, help="Min BPM for high-BPM search (default 200)")
+    parser.add_argument("--max-bpm", type=float, default=3000.0, help="Max BPM for high-BPM search (default 3000)")
+    args = parser.parse_args()
+
+    if args.high_bpm:
+        payload = dsh_analyze_high_bpm(
+            args.audio_path,
+            args.output_dir,
+            min_bpm=args.min_bpm,
+            max_bpm=args.max_bpm,
+        )
+    else:
+        payload = dsh_analyze_song(args.audio_path, args.output_dir)
     print(json.dumps(payload, ensure_ascii=False, indent=2))

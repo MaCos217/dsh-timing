@@ -507,6 +507,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .badge.rec { background: rgba(77, 240, 184, 0.10); color: #5ef2b5; border: 1px solid rgba(77, 240, 184, 0.36); }
   .badge.acc { background: rgba(167, 139, 250, 0.12); color: #cfc0ff; border: 1px solid rgba(167, 139, 250, 0.42); }
   .badge.rit { background: rgba(255, 181, 71, 0.10); color: #ffc872; border: 1px solid rgba(255, 181, 71, 0.42); }
+  .badge.high { background: rgba(255, 77, 109, 0.14); color: #ff9eb0; border: 1px solid rgba(255, 77, 109, 0.48); }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; vertical-align: 0; }
 
   /* Collapsible Details Stack */
@@ -1205,7 +1206,11 @@ function renderSegments() {
     const tr = document.createElement('tr');
     const badge = s.segment_type === 'accelerando'
       ? '<span class="badge acc">渐加速</span>'
-      : (s.segment_type === 'ritardando' ? '<span class="badge rit">渐减速</span>' : '<span class="badge rec">恒速</span>');
+      : (s.segment_type === 'ritardando'
+          ? '<span class="badge rit">渐减速</span>'
+          : (s.segment_type === 'high_bpm'
+              ? '<span class="badge high">超高速</span>'
+              : '<span class="badge rec">恒速</span>'));
     tr.innerHTML = `
       <td>${fmtTime(s.start_sec)} – ${fmtTime(s.end_sec)} <span style="color:var(--muted)">(${s.start_sec}s)</span></td>
       <td>${badge}</td>
@@ -1692,31 +1697,60 @@ function drawCurve() {
   const { dpr, W, H } = canvasBox(canvas);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
-  if (!V2 || V2.viterbi_bpms.length === 0) return;
+  if (!V2 || (V2.viterbi_bpms.length === 0 && V2.beat_bpms.length === 0)) return;
 
   const dur = V1.audio_info.duration || 1;
-  const allB = [...V2.viterbi_bpms, ...V2.beat_bpms];
-  const rawMin = Math.min(...allB), rawMax = Math.max(...allB);
-  const pad = Math.max(12, (rawMax - rawMin) * 0.12);
-  const minB = Math.max(40, Math.floor((rawMin - pad) / 10) * 10);
-  const maxB = Math.ceil((rawMax + pad) / 10) * 10;
+  let rawMin = Infinity, rawMax = -Infinity;
+  const scan = (arr) => {
+    if (!arr) return;
+    for (let i = 0; i < arr.length; i++) {
+      const v = Number(arr[i]);
+      if (Number.isFinite(v) && v > 0) {
+        if (v < rawMin) rawMin = v;
+        if (v > rawMax) rawMax = v;
+      }
+    }
+  };
+  scan(V2.viterbi_bpms);
+  scan(V2.beat_bpms);
+  if (V2.segments) {
+    V2.segments.forEach(s => {
+      if (s.start_bpm > 0) { rawMin = Math.min(rawMin, s.start_bpm); rawMax = Math.max(rawMax, s.start_bpm); }
+      if (s.end_bpm > 0) { rawMin = Math.min(rawMin, s.end_bpm); rawMax = Math.max(rawMax, s.end_bpm); }
+      if (s.mean_bpm > 0) { rawMin = Math.min(rawMin, s.mean_bpm); rawMax = Math.max(rawMax, s.mean_bpm); }
+    });
+  }
+  if (!Number.isFinite(rawMin) || !Number.isFinite(rawMax)) return;
 
+  const span = Math.max(10, rawMax - rawMin);
+  const pad = Math.max(12, span * 0.12);
+  const roundUnit = rawMax >= 1000 ? 100 : (rawMax >= 400 ? 50 : 10);
+  const minB = Math.max(40, Math.floor((rawMin - pad) / roundUnit) * roundUnit);
+  const maxB = Math.ceil((rawMax + pad) / roundUnit) * roundUnit;
+
+  const leftPad = maxB >= 1000 ? 56 : 46;
   const yOf = (b) => H - 18 - ((b - minB) / Math.max(1, maxB - minB)) * (H - 34);
-  const xOf = (t) => 46 + (t / dur) * (W - 58);
+  const xOf = (t) => leftPad + (t / dur) * (W - leftPad - 12);
 
   ctx.strokeStyle = 'rgba(150, 170, 224, 0.10)';
   ctx.lineWidth = 1;
   ctx.fillStyle = '#7a85a3';
   ctx.font = '10.5px "JetBrains Mono", Consolas, monospace';
-  const step = Math.max(10, Math.round((maxB - minB) / 5 / 10) * 10);
+  const rawStep = (maxB - minB) / 5;
+  const niceSteps = [10, 20, 25, 50, 100, 200, 250, 500, 1000];
+  let step = niceSteps[niceSteps.length - 1];
+  for (let i = 0; i < niceSteps.length; i++) {
+    if (niceSteps[i] >= rawStep) { step = niceSteps[i]; break; }
+  }
   for (let b = minB; b <= maxB; b += step) {
     const y = Math.round(yOf(b)) + 0.5;
-    ctx.beginPath(); ctx.moveTo(42, y); ctx.lineTo(W - 8, y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(leftPad - 4, y); ctx.lineTo(W - 8, y); ctx.stroke();
     ctx.fillText(String(b), 6, y + 3.5);
   }
 
   ctx.fillStyle = 'rgba(34, 211, 238, 0.56)';
-  for (let i = 0; i < V2.beat_bpms.length; i++) {
+  const beatStride = V2.beat_bpms.length > 1500 ? Math.ceil(V2.beat_bpms.length / 1500) : 1;
+  for (let i = 0; i < V2.beat_bpms.length; i += beatStride) {
     const x = xOf(V2.beat_times_sec[i]);
     const y = yOf(V2.beat_bpms[i]);
     ctx.beginPath(); ctx.arc(x, y, 2.2, 0, Math.PI * 2); ctx.fill();

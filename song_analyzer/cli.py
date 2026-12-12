@@ -10,6 +10,7 @@ from typing import Optional
 
 from .audio_io import load_audio
 from .bpm_v1 import analyze_bpm_v1, BpmAnalysisResult
+from .high_bpm import analyze_high_bpm, fuse_high_bpm_into_v2, HighBpmResult
 from .hpss import extract_onset_features
 from .report_html import generate_html_report
 from .rhythm_v4 import analyze_rhythm_game_v4, RhythmGameResult
@@ -135,6 +136,70 @@ def format_markdown_summary(
     return "\n".join(lines)
 
 
+def run_high_bpm_analysis(
+    audio_path: str,
+    html_out: str | None = None,
+    json_out: str | None = None,
+    min_bpm: float = 200.0,
+    max_bpm: float = 3000.0,
+    enable_v3: bool = True,
+    enable_v4: bool = True,
+    style_backend: str = "acoustic_heuristic",
+    onnx_dir: str | None = None,
+) -> tuple[
+    BpmAnalysisResult,
+    VariableTempoResult,
+    Optional[StyleAnalysisResult],
+    Optional[RhythmGameResult],
+    Optional[AudioQualityResult],
+    HighBpmResult,
+    str | None,
+    str | None,
+]:
+    """Run dedicated 200–3000 BPM high-BPM engine and fuse >= 300 BPM segments into regular V2 base."""
+    audio, sr, info = load_audio(audio_path, target_sr=44100)
+    features = extract_onset_features(audio, sr, target_env_sr=500.0)
+    v1 = analyze_bpm_v1(features, info)
+    base_v2 = analyze_variable_tempo_v2(features, info)
+    high_res = analyze_high_bpm(
+        audio=audio,
+        sr=sr,
+        audio_info=info,
+        min_bpm=min_bpm,
+        max_bpm=max_bpm,
+    )
+    v2 = fuse_high_bpm_into_v2(base_v2, high_res, info.duration, override_min_bpm=300.0)
+    v3 = (
+        analyze_style_v3(audio, sr, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
+        if enable_v3
+        else None
+    )
+    v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio, sr=sr) if enable_v4 else None
+    quality = analyze_audio_quality(audio, sr, info)
+
+    if html_out:
+        generate_html_report(v1, html_out, v2_result=v2, v3_result=v3, v4_result=v4, quality_result=quality)
+    if json_out:
+        jparent = os.path.dirname(os.path.abspath(json_out))
+        if jparent:
+            os.makedirs(jparent, exist_ok=True)
+        with open(json_out, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "v1": v1.to_dict(),
+                    "v2": v2.to_dict() if v2 else None,
+                    "v3": v3.to_dict() if v3 else None,
+                    "v4": v4.to_dict() if v4 else None,
+                    "quality": quality.to_dict() if quality else None,
+                    "high_bpm": high_res.to_dict(),
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+    return v1, v2, v3, v4, quality, high_res, html_out, json_out
+
+
 def run_analysis(
     audio_path: str,
     html_out: str | None = None,
@@ -144,6 +209,9 @@ def run_analysis(
     enable_v4: bool = True,
     style_backend: str = "acoustic_heuristic",
     onnx_dir: str | None = None,
+    high_bpm: bool = False,
+    min_bpm: float = 200.0,
+    max_bpm: float = 3000.0,
 ) -> tuple[
     BpmAnalysisResult,
     Optional[VariableTempoResult],
@@ -153,6 +221,20 @@ def run_analysis(
     str | None,
     str | None,
 ]:
+    if high_bpm:
+        v1, v2, v3, v4, quality, _, html_p, json_p = run_high_bpm_analysis(
+            audio_path,
+            html_out=html_out,
+            json_out=json_out,
+            min_bpm=min_bpm,
+            max_bpm=max_bpm,
+            enable_v3=enable_v3,
+            enable_v4=enable_v4,
+            style_backend=style_backend,
+            onnx_dir=onnx_dir,
+        )
+        return v1, v2, v3, v4, quality, html_p, json_p
+
     audio, sr, info = load_audio(audio_path, target_sr=44100)
     features = extract_onset_features(audio, sr, target_env_sr=500.0)
     v1 = analyze_bpm_v1(features, info)
@@ -197,6 +279,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-v4", action="store_true", help="跳过 V4 音游向分析（拍号/Swing/细分/NPS）")
     parser.add_argument("--style-backend", default="acoustic_heuristic", choices=["acoustic_heuristic", "essentia_onnx"])
     parser.add_argument("--onnx-dir", default=None, help="当使用 essentia_onnx 后端时的模型权重目录")
+    parser.add_argument("--high-bpm", action="store_true", help="启用 200–3000 BPM 超高速引擎（Speedcore / Extratone / 混合整活曲）")
+    parser.add_argument("--min-bpm", type=float, default=200.0, help="超高速引擎搜索下限 BPM（默认 200）")
+    parser.add_argument("--max-bpm", type=float, default=3000.0, help="超高速引擎搜索上限 BPM（默认 3000）")
     parser.add_argument("--print-json", action="store_true", help="直接向 stdout 打印 JSON 结果")
     args = parser.parse_args(argv)
 
@@ -204,31 +289,42 @@ def main(argv: list[str] | None = None) -> int:
     html_out = f"{stem}-analysis.html" if args.html == "AUTO" else args.html
     json_out = f"{stem}-analysis.json" if args.json == "AUTO" else args.json
 
-    v1, v2, v3, v4, quality, html_path, _ = run_analysis(
-        args.audio,
-        html_out=html_out,
-        json_out=json_out,
-        enable_v2=not args.no_v2,
-        enable_v3=not args.no_v3,
-        enable_v4=not args.no_v4,
-        style_backend=args.style_backend,
-        onnx_dir=args.onnx_dir,
-    )
+    high_res: Optional[HighBpmResult] = None
+    if args.high_bpm:
+        v1, v2, v3, v4, quality, high_res, html_path, _ = run_high_bpm_analysis(
+            args.audio,
+            html_out=html_out,
+            json_out=json_out,
+            min_bpm=args.min_bpm,
+            max_bpm=args.max_bpm,
+            enable_v3=not args.no_v3,
+            enable_v4=not args.no_v4,
+            style_backend=args.style_backend,
+            onnx_dir=args.onnx_dir,
+        )
+    else:
+        v1, v2, v3, v4, quality, html_path, _ = run_analysis(
+            args.audio,
+            html_out=html_out,
+            json_out=json_out,
+            enable_v2=not args.no_v2,
+            enable_v3=not args.no_v3,
+            enable_v4=not args.no_v4,
+            style_backend=args.style_backend,
+            onnx_dir=args.onnx_dir,
+        )
 
     if args.print_json:
-        print(
-            json.dumps(
-                {
-                    "v1": v1.to_dict(),
-                    "v2": v2.to_dict() if v2 else None,
-                    "v3": v3.to_dict() if v3 else None,
-                    "v4": v4.to_dict() if v4 else None,
-                    "quality": quality.to_dict() if quality else None,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        payload = {
+            "v1": v1.to_dict(),
+            "v2": v2.to_dict() if v2 else None,
+            "v3": v3.to_dict() if v3 else None,
+            "v4": v4.to_dict() if v4 else None,
+            "quality": quality.to_dict() if quality else None,
+        }
+        if high_res is not None:
+            payload["high_bpm"] = high_res.to_dict()
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(format_markdown_summary(v1, v2=v2, v3=v3, v4=v4, quality=quality, html_path=html_path))
     return 0

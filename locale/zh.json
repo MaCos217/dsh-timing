@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "音游制谱 Timing 分析",
-    "description": "测算 BPM、精确 Offset、变速红线、拍号/Swing/细分/NPS 与骤停演出点，并生成离线交互式 HTML 核验台（支持 osu! / Phigros RPE / Malody / StepMania 导出）。"
+    "description": "测算 BPM、精确 Offset、变速红线、200–3000 BPM 超高速 Speedcore/Extratone 融合测速（analyze_high_bpm）、拍号/Swing/细分/NPS 与骤停演出点，并生成离线交互式 HTML 核验台（支持 osu! / Phigros RPE / Malody / StepMania 导出）。"
   }
 }
