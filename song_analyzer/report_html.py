@@ -508,6 +508,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .badge.acc { background: rgba(167, 139, 250, 0.12); color: #cfc0ff; border: 1px solid rgba(167, 139, 250, 0.42); }
   .badge.rit { background: rgba(255, 181, 71, 0.10); color: #ffc872; border: 1px solid rgba(255, 181, 71, 0.42); }
   .badge.high { background: rgba(255, 77, 109, 0.14); color: #ff9eb0; border: 1px solid rgba(255, 77, 109, 0.48); }
+  .badge.warn { background: rgba(255, 181, 71, 0.14); color: #ffcf70; border: 1px solid rgba(255, 181, 71, 0.52); }
+  .badge.brk { background: rgba(148, 163, 184, 0.12); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.38); }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; vertical-align: 0; }
 
   /* Collapsible Details Stack */
@@ -1204,13 +1206,20 @@ function renderSegments() {
   tbody.innerHTML = '';
   V2.segments.forEach(s => {
     const tr = document.createElement('tr');
-    const badge = s.segment_type === 'accelerando'
-      ? '<span class="badge acc">渐加速</span>'
-      : (s.segment_type === 'ritardando'
-          ? '<span class="badge rit">渐减速</span>'
-          : (s.segment_type === 'high_bpm'
-              ? '<span class="badge high">超高速</span>'
-              : '<span class="badge rec">恒速</span>'));
+    let badge;
+    if (s.segment_type === 'break') {
+      badge = '<span class="badge brk">停顿过渡</span>';
+    } else if (s.low_confidence || s.p85_ms > 120) {
+      badge = '<span class="badge warn">不可靠(需人工)</span>';
+    } else if (s.segment_type === 'accelerando') {
+      badge = '<span class="badge acc">渐加速</span>';
+    } else if (s.segment_type === 'ritardando') {
+      badge = '<span class="badge rit">渐减速</span>';
+    } else if (s.segment_type === 'high_bpm') {
+      badge = '<span class="badge high">超高速</span>';
+    } else {
+      badge = '<span class="badge rec">恒速</span>';
+    }
     tr.innerHTML = `
       <td>${fmtTime(s.start_sec)} – ${fmtTime(s.end_sec)} <span style="color:var(--muted)">(${s.start_sec}s)</span></td>
       <td>${badge}</td>

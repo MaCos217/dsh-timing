@@ -6,7 +6,7 @@
 
 - **高精度 BPM 与 Offset 测算（V1）**：支持倍比候选对比、首个显著起音偏差与网格精度 `p85`。
 - **变速与红线追踪（V2）**：自动识别恒速 / 阶梯变速 / 渐变速 / 相位重置，生成可直接导入的红线 TimingPoints（支持红线抽稀）。
-- **超高速 BPM 引擎（`analyze_high_bpm`，200–3000 BPM）**：专为 Speedcore / Splittercore / Extratone / *Hello (BPM) 2024* 类混合整活曲设计，基于 44.1kHz 亚毫秒包络（0.7256 ms）调制谱与相位折叠精确测算高速段 BPM 与毫秒 Offset，并将 ≥300 BPM 高速段无缝融合至常规 V2 基底与四引擎导出。
+- **超高速 BPM 引擎（`analyze_high_bpm`，200–3000 BPM）**：专为 Speedcore / Splittercore / Extratone / *Hello (BPM) 2024* 类混合整活曲设计，基于 44.1kHz 双频带亚毫秒包络（60–4000 Hz + 4000–12000 Hz 高频瞬态，抗砖墙限幅）调制谱、短窗爆发补抓、高 p85 坏段单层残差复检与相位折叠，精确融合 ≥300 BPM 高速段至常规 V2 基底，并自动标注 `停顿过渡` 与 `不可靠(需人工)` 段落。
 - **音游制谱套件（V4）**：拍号与摇摆度（Swing）、1/1–1/6 细分占比、NPS 起音密度、高能爆发段、三连音预警段、骤停（Stop Gimmick）检测、Extratone 脉冲段。
 - **曲风与预览点推荐（V3）**：14 类曲风倾向、曲式能量分段与自动推荐 `PreviewTime`（自动填入 `.osu` 模板）。
 - **离线交互式 HTML 核验台**：Gemini Neon 暗色工业风界面，内置波形缩放/拖拽/悬停读数、同步节拍器、A/B 循环、Tap BPM、三频段参考叠加（底鼓/人声/军鼓），一键导出 **osu! / Phigros (RPE) / Malody (.mc) / StepMania (.sm)** 及空白 `.osu` 模板。

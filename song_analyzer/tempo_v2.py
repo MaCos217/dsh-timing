@@ -24,9 +24,10 @@ class TempoSegment:
     end_bpm: float
     mean_bpm: float
     offset_ms: float
-    segment_type: str  # "constant", "accelerando", "ritardando", "unmetered"
+    segment_type: str  # "constant", "accelerando", "ritardando", "unmetered", "high_bpm", "break"
     beat_count: int
     p85_ms: float
+    low_confidence: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)

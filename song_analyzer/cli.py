@@ -10,7 +10,7 @@ from typing import Optional
 
 from .audio_io import load_audio
 from .bpm_v1 import analyze_bpm_v1, BpmAnalysisResult
-from .high_bpm import analyze_high_bpm, fuse_high_bpm_into_v2, HighBpmResult
+from .high_bpm import analyze_high_bpm, compute_dual_band_envelopes, fuse_high_bpm_into_v2, HighBpmResult
 from .hpss import extract_onset_features
 from .report_html import generate_html_report
 from .rhythm_v4 import analyze_rhythm_game_v4, RhythmGameResult
@@ -92,8 +92,16 @@ def format_markdown_summary(
             "| :--- | :--- | ---: | ---: | ---: | ---: |",
         ])
         for s in v2.segments:
+            if s.segment_type == "break":
+                seg_label = "停顿过渡 (break)"
+            elif getattr(s, "low_confidence", False) or s.p85_ms > 120.0:
+                seg_label = f"不可靠(需人工) / {s.segment_type}"
+            elif s.segment_type == "high_bpm":
+                seg_label = "超高速 (high_bpm)"
+            else:
+                seg_label = s.segment_type
             lines.append(
-                f"| {s.start_sec:.2f}s – {s.end_sec:.2f}s | {s.segment_type} | "
+                f"| {s.start_sec:.2f}s – {s.end_sec:.2f}s | {seg_label} | "
                 f"{s.start_bpm:.1f} → {s.end_bpm:.1f} | {s.mean_bpm:.1f} | {s.beat_count} | {s.p85_ms:.1f} |"
             )
     else:
@@ -176,14 +184,22 @@ def run_high_bpm_analysis(
     features = extract_onset_features(audio, sr, target_env_sr=500.0)
     v1 = analyze_bpm_v1(features, info)
     base_v2 = analyze_variable_tempo_v2(features, info)
+    dual_envs = compute_dual_band_envelopes(audio, sr=sr)
     high_res = analyze_high_bpm(
         audio=audio,
         sr=sr,
         audio_info=info,
+        dual_envelopes=dual_envs,
         min_bpm=min_bpm,
         max_bpm=max_bpm,
     )
-    v2 = fuse_high_bpm_into_v2(base_v2, high_res, info.duration, override_min_bpm=300.0)
+    v2 = fuse_high_bpm_into_v2(
+        base_v2,
+        high_res,
+        info.duration,
+        override_min_bpm=300.0,
+        dual_envelopes=dual_envs,
+    )
     v3 = (
         analyze_style_v3(audio, sr, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
         if enable_v3

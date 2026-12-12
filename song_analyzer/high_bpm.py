@@ -2,15 +2,18 @@
 
 Zero new dependencies — pure NumPy + SciPy DSP:
   1. Native 44.1 kHz decoding (no 22.05 kHz downsampling) to preserve sub-millisecond kick transients.
-  2. 60–4000 Hz zero-phase Butterworth bandpass -> full-wave rectification -> hop=32 RMS envelope
-     (~0.7256 ms resolution, 1378.125 Hz frame rate) + 1st-order positive difference transient boost.
-  3. Dual-scale modulation spectrum scan:
-     - Primary 2.0 s window (hop 0.5 s) across [min_bpm, max_bpm] with zero-padded rFFT (n_fft = 65536).
+  2. Dual-band sub-ms RMS + transient envelopes (hop=32, ~0.7256 ms / 1378.125 Hz):
+     - Mid band: 60–4000 Hz (kick body + click).
+     - High band: 4000–12000 Hz (hi-hat / sharp click transients surviving supersaw brickwall limiting;
+       auto-skipped if sample rate is insufficient or high-band energy is negligible).
+  3. Fast dual-scale modulation spectrum scan (n_fft=16384 for sliding windows):
+     - Primary 2.0 s window (hop 0.5 s) across [min_bpm, max_bpm], picking higher-SNR band per window.
      - Agile 1.0 s short window (hop 0.25 s) across [900, max_bpm] to catch 2–4 s Extratone bursts.
   4. Long-baseline full-segment BPM refinement + 1/2x / 1x / 2x pulse fill-rate disambiguation +
      sub-millisecond phase-folding offset estimation -> standard osu! TimingPoints.
-  5. Quality gating (p85_ms & relative period error) to suppress noisy transition false positives,
-     strict non-overlapping timeline enforcement, and monotonic redline fusion into V2 VariableTempoResult.
+  5. Quality gating, single-pass residual re-check on high-p85 (>120 ms) non-silent V2 bad segments
+     (no recursion, min 1.5 s, strict p85 <= 35 ms acceptance), strict non-overlapping timeline,
+     monotonic redlines, and explicit low_confidence / short break tagging.
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ from .tempo_v2 import TempoSegment, TimingPoint, VariableTempoResult
 
 HIGH_BPM_HOP = 32
 HIGH_BPM_DEFAULT_SR = 44100
+DEFAULT_WIN_NFFT = 16384
 
 
 @dataclass
@@ -40,6 +44,7 @@ class HighBpmSegment:
     p85_ms: float = 0.0
     beat_count: int = 0
     fill_rate: float = 0.0
+    band: str = "mid"  # "mid" (60-4000Hz) or "high" (4000-12000Hz)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -58,12 +63,14 @@ class HighBpmResult:
     peak_bpm: float
     dominant_bpm: float
     notes: list[str]
+    high_band_active: bool = False
 
     def to_dict(self) -> dict:
         return {
             "min_bpm": self.min_bpm,
             "max_bpm": self.max_bpm,
             "env_sr": round(self.env_sr, 4),
+            "high_band_active": self.high_band_active,
             "segments": [s.to_dict() for s in self.segments],
             "timing_points": [tp.to_dict() for tp in self.timing_points],
             "window_times_sec": self.window_times_sec,
@@ -75,20 +82,17 @@ class HighBpmResult:
         }
 
 
-def compute_subms_envelope(
-    audio: np.ndarray,
-    sr: int = HIGH_BPM_DEFAULT_SR,
+def _band_subms_envelope(
+    y: np.ndarray,
+    sr: int,
+    lo_hz: float,
+    hi_hz: float,
     hop: int = HIGH_BPM_HOP,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Extract sub-millisecond modulation & transient envelopes at sr/hop (~1378.125 Hz for 44100/32).
-
-    Returns:
-        (mod_env, transient_env, env_sr)
-    """
-    y = np.asarray(audio, dtype=np.float64)
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Compute (mod_env, transient_env, env_sr, raw_band_rms) for a single frequency band."""
     nyq = sr * 0.5
-    lo = max(20.0, 60.0) / nyq
-    hi = min(0.95, 4000.0 / nyq)
+    lo = max(20.0, lo_hz) / nyq
+    hi = min(0.95, hi_hz / nyq)
     sos = butter(4, [lo, hi], btype="band", output="sos")
 
     if len(y) > 30:
@@ -96,11 +100,13 @@ def compute_subms_envelope(
     else:
         y_filt = y
 
+    raw_band_rms = float(np.sqrt(np.mean(y_filt * y_filt))) if y_filt.size else 0.0
     rect = np.abs(y_filt)
     n_frames = len(rect) // hop
+    env_sr = sr / float(hop)
     if n_frames < 8:
         empty = np.zeros(max(1, n_frames), dtype=np.float64)
-        return empty, empty, sr / float(hop)
+        return empty, empty, env_sr, raw_band_rms
 
     frames = rect[: n_frames * hop].reshape(n_frames, hop)
     rms_env = np.sqrt(np.mean(frames * frames, axis=1))
@@ -113,8 +119,46 @@ def compute_subms_envelope(
 
     mod_env = 0.35 * rms_norm + 0.65 * diff_norm
     transient_env = 0.15 * rms_norm + 0.85 * diff_norm
-    env_sr = sr / float(hop)
-    return mod_env, transient_env, env_sr
+    return mod_env, transient_env, env_sr, raw_band_rms
+
+
+def compute_subms_envelope(
+    audio: np.ndarray,
+    sr: int = HIGH_BPM_DEFAULT_SR,
+    hop: int = HIGH_BPM_HOP,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Extract primary 60–4000 Hz sub-millisecond modulation & transient envelopes."""
+    y = np.asarray(audio, dtype=np.float64)
+    mod_env, tr_env, env_sr, _ = _band_subms_envelope(y, sr, 60.0, 4000.0, hop=hop)
+    return mod_env, tr_env, env_sr
+
+
+def compute_dual_band_envelopes(
+    audio: np.ndarray,
+    sr: int = HIGH_BPM_DEFAULT_SR,
+    hop: int = HIGH_BPM_HOP,
+) -> dict:
+    """Compute dual-band sub-ms envelopes: mid (60–4000 Hz) + high (4000–12000 Hz, if valid)."""
+    y = np.asarray(audio, dtype=np.float64)
+    mid_mod, mid_tr, env_sr, mid_rms = _band_subms_envelope(y, sr, 60.0, 4000.0, hop=hop)
+
+    hi_mod: Optional[np.ndarray] = None
+    hi_tr: Optional[np.ndarray] = None
+    # High band requires Nyquist > 12.6 kHz (sr >= 26000) and meaningful high-frequency energy
+    if sr >= 26000:
+        cand_mod, cand_tr, _, hi_rms = _band_subms_envelope(y, sr, 4000.0, 12000.0, hop=hop)
+        if mid_rms > 1e-9 and (hi_rms / mid_rms) >= 0.015:
+            hi_mod = cand_mod
+            hi_tr = cand_tr
+
+    return {
+        "mid_mod": mid_mod,
+        "mid_tr": mid_tr,
+        "hi_mod": hi_mod,
+        "hi_tr": hi_tr,
+        "env_sr": env_sr,
+        "high_band_active": hi_mod is not None,
+    }
 
 
 def _parabolic_peak_freq(mag: np.ndarray, pk_idx: int, df: float) -> float:
@@ -148,7 +192,7 @@ def _estimate_window_bpm(
     env_sr: float,
     min_bpm: float,
     max_bpm: float,
-    n_fft: int = 65536,
+    n_fft: int = DEFAULT_WIN_NFFT,
 ) -> tuple[float, float, bool]:
     """Estimate BPM and SNR for a single modulation-envelope window."""
     n = len(seg)
@@ -182,7 +226,6 @@ def _estimate_window_bpm(
     pk_idx = i_lo + rel_pk
     pk_val = float(mag[pk_idx])
 
-    # Guard against locking onto 2x or 3x harmonic of a true fundamental inside [f_lo, f_hi]
     for div in (2, 3):
         sub_center = int(round(pk_idx / float(div)))
         if sub_center >= i_lo:
@@ -205,7 +248,6 @@ def _estimate_window_bpm(
     exact_freq = _parabolic_peak_freq(mag, pk_idx, df)
     exact_bpm = exact_freq * 60.0
 
-    # Low-band fundamental check: reject harmonics of normal-range beats (60–288 BPM)
     low_hi_hz = min(f_lo, 4.8)
     if low_hi_hz > 1.2 and exact_freq > low_hi_hz:
         l_lo = max(1, int(math.floor(1.0 / df)))
@@ -226,6 +268,25 @@ def _estimate_window_bpm(
                     return round(exact_bpm, 2), round(snr, 2), False
 
     return round(exact_bpm, 2), round(snr, 2), True
+
+
+def _estimate_dual_band_window(
+    mid_seg: np.ndarray,
+    hi_seg: Optional[np.ndarray],
+    env_sr: float,
+    min_bpm: float,
+    max_bpm: float,
+    n_fft: int = DEFAULT_WIN_NFFT,
+) -> tuple[float, float, bool, str]:
+    """Compare mid (60-4000Hz) and high (4000-12000Hz) modulation spectra; pick higher-SNR valid result."""
+    m_bpm, m_snr, m_ok = _estimate_window_bpm(mid_seg, env_sr, min_bpm, max_bpm, n_fft=n_fft)
+    if hi_seg is None or len(hi_seg) < 32:
+        return m_bpm, m_snr, m_ok, "mid"
+
+    h_bpm, h_snr, h_ok = _estimate_window_bpm(hi_seg, env_sr, min_bpm, max_bpm, n_fft=n_fft)
+    if h_ok and (not m_ok or h_snr > m_snr):
+        return h_bpm, h_snr, True, "high"
+    return m_bpm, m_snr, m_ok, "mid"
 
 
 def _phase_fold_stats(
@@ -280,7 +341,6 @@ def _phase_fold_stats(
     aligned_start = max(0.0, k0 * period_sec + phase_sec)
     offset_ms = round(aligned_start * 1000.0, 2)
 
-    # Pulse fill-rate: fraction of expected beat slots with an actual transient peak nearby (+/- 25% period)
     nz = seg[seg > 0]
     p85_ms = 0.0
     fill_rate = 0.0
@@ -321,11 +381,7 @@ def _refine_segment_bpm_long_baseline(
     min_bpm: float,
     max_bpm: float,
 ) -> tuple[float, float, float, int, float]:
-    """Long-baseline full-segment BPM refinement + 1/2x / 1x / 2x pulse fill-rate disambiguation.
-
-    Returns:
-        (refined_bpm, offset_ms, p85_ms, beat_count, fill_rate)
-    """
+    """Long-baseline full-segment BPM refinement + 1/2x / 1x / 2x pulse fill-rate disambiguation."""
     i0 = max(0, int(round(start_sec * env_sr)))
     i1 = min(len(mod_env), int(round(end_sec * env_sr)))
     seg = mod_env[i0:i1]
@@ -335,7 +391,7 @@ def _refine_segment_bpm_long_baseline(
         return round(rough_bpm, 2), off, p85, cnt, fill
 
     x = (seg - float(np.mean(seg))) * np.hanning(len(seg))
-    n_fft = max(131072, 1 << int(math.ceil(math.log2(len(x) * 4))))
+    n_fft = max(65536, 1 << int(math.ceil(math.log2(len(x) * 4))))
     mag = np.abs(np.fft.rfft(x, n=n_fft))
     df = env_sr / float(n_fft)
 
@@ -355,10 +411,8 @@ def _refine_segment_bpm_long_baseline(
 
     chosen_bpm = base_bpm
     chosen_mag = base_mag
-    chosen_fill = base_fill
     chosen_sharp = base_sharp
 
-    # Pulse fill-rate disambiguation against 1/2x and 2x candidates
     for mult in (0.5, 2.0):
         cand_target = base_bpm * mult
         if not (min_bpm <= cand_target <= max_bpm):
@@ -366,15 +420,12 @@ def _refine_segment_bpm_long_baseline(
         c_bpm, c_mag = _fft_peak_near(cand_target, tol=0.03)
         _, _, _, c_fill, c_sharp = _phase_fold_stats(transient_env, env_sr, start_sec, end_sec, c_bpm)
         if mult == 2.0:
-            # Upgrade to 2x only if nearly every 2x pulse slot is filled AND spectral peak is strong
             if c_fill >= 0.85 and c_mag >= 0.65 * base_mag and c_sharp >= base_sharp * 0.92:
-                chosen_bpm, chosen_mag, chosen_fill, chosen_sharp = c_bpm, c_mag, c_fill, c_sharp
+                chosen_bpm, chosen_mag, chosen_sharp = c_bpm, c_mag, c_sharp
         else:
-            # Step down to 1/2x if 1x misses many beats while 1/2x fills cleanly with solid spectral energy
             if base_fill < 0.58 and c_fill >= 0.80 and c_mag >= 0.50 * base_mag:
-                chosen_bpm, chosen_mag, chosen_fill, chosen_sharp = c_bpm, c_mag, c_fill, c_sharp
+                chosen_bpm, chosen_mag, chosen_sharp = c_bpm, c_mag, c_sharp
 
-    # Fine long-baseline comb scan around chosen_bpm (+/- 1.2%, 25 points) for segments >= 1.5s
     if (end_sec - start_sec) >= 1.5:
         grid = np.linspace(chosen_bpm * 0.988, chosen_bpm * 1.012, 25)
         best_score = -1.0
@@ -384,16 +435,13 @@ def _refine_segment_bpm_long_baseline(
             g_bin = int(round((g_bpm / 60.0) / df))
             g_mag = float(mag[min(len(mag) - 1, max(1, g_bin))])
             mag_norm = g_mag / (chosen_mag + 1e-12)
-            # Combine long-baseline comb sharpness with spectral agreement
             score = g_sharp * (0.55 + 0.45 * min(1.2, mag_norm))
             if score > best_score:
                 best_score = score
                 best_b = float(g_bpm)
-        # Accept fine-tuned BPM if it stays close to spectral peak and improves sharpness
         if abs(best_b - chosen_bpm) / max(1.0, chosen_bpm) <= 0.015:
             chosen_bpm = best_b
 
-    # Snap cleanly to integer BPM if within 0.15 BPM
     nearest_int = round(chosen_bpm)
     if abs(chosen_bpm - nearest_int) <= 0.15:
         chosen_bpm = float(nearest_int)
@@ -412,13 +460,11 @@ def _passes_high_bpm_quality_gate(seg: HighBpmSegment) -> bool:
     rel_p85 = seg.p85_ms / period_ms
 
     if seg.bpm < 300.0:
-        return True  # Not used for >=300 override anyway
+        return True
     if seg.bpm < 700.0:
-        # Strict gate for 300–700 BPM to eliminate 339/348/386/409/511 BPM transition noise
         return seg.p85_ms <= 38.0 and rel_p85 <= 0.35 and seg.snr >= 7.0
     if seg.bpm < 900.0:
         return seg.p85_ms <= 32.0 and rel_p85 <= 0.40 and seg.snr >= 7.5
-    # >= 900 BPM Extratone band: short period, use relative period gate + SNR
     return rel_p85 <= 0.45 and seg.snr >= 5.0
 
 
@@ -439,13 +485,11 @@ def _enforce_non_overlapping_high_segments(segments: list[HighBpmSegment]) -> li
             cleaned.append(curr)
             continue
 
-        # Enclosed segment: keep the higher-SNR one
         if curr.end_sec <= prev.end_sec:
             if curr.snr > prev.snr * 1.15:
                 cleaned[-1] = curr
             continue
 
-        # Partial overlap: choose unique cut point (higher-SNR segment gets priority, else midpoint)
         if curr.snr > prev.snr * 1.25:
             cut = curr.start_sec
         elif prev.snr > curr.snr * 1.25:
@@ -456,7 +500,6 @@ def _enforce_non_overlapping_high_segments(segments: list[HighBpmSegment]) -> li
         prev.end_sec = round(cut, 2)
         curr.start_sec = round(cut, 2)
 
-        # Re-anchor curr.offset_ms if trimming pushed start_sec past offset_ms
         period_ms = 60000.0 / max(1.0, curr.bpm)
         if curr.offset_ms < curr.start_sec * 1000.0 - 1.0:
             k = math.ceil((curr.start_sec * 1000.0 - curr.offset_ms) / period_ms)
@@ -487,13 +530,11 @@ def _enforce_non_overlapping_v2_segments(segments: list[TempoSegment]) -> list[T
             cleaned.append(curr)
             continue
 
-        # Enclosed segment
         if curr.end_sec <= prev.end_sec:
             if curr.segment_type == "high_bpm" and prev.segment_type != "high_bpm":
                 cleaned[-1] = curr
             continue
 
-        # Partial overlap: high_bpm keeps its boundary if paired with non-high_bpm, else midpoint
         if prev.segment_type == "high_bpm" and curr.segment_type != "high_bpm":
             cut = prev.end_sec
         elif curr.segment_type == "high_bpm" and prev.segment_type != "high_bpm":
@@ -518,12 +559,12 @@ def _enforce_non_overlapping_v2_segments(segments: list[TempoSegment]) -> list[T
 
 
 def _group_raw_hits(
-    raw_hits: list[tuple[float, float, float, float]],
+    raw_hits: list[tuple[float, float, float, float, str]],
     hop_sec: float,
     merge_tol: float,
 ) -> list[dict]:
     grouped: list[dict] = []
-    for t0, t1, bpm, snr in raw_hits:
+    for t0, t1, bpm, snr, band in raw_hits:
         if grouped:
             prev = grouped[-1]
             prev_bpm = float(np.median(prev["bpms"]))
@@ -533,14 +574,23 @@ def _group_raw_hits(
                 prev["end_sec"] = max(prev["end_sec"], t1)
                 prev["bpms"].append(bpm)
                 prev["snrs"].append(snr)
+                prev["bands"].append(band)
                 continue
         grouped.append({
             "start_sec": t0,
             "end_sec": t1,
             "bpms": [bpm],
             "snrs": [snr],
+            "bands": [band],
         })
     return grouped
+
+
+def _pick_band_envelopes(dual: dict, bands: list[str]) -> tuple[np.ndarray, np.ndarray, str]:
+    hi_votes = sum(1 for b in bands if b == "high")
+    if dual["hi_mod"] is not None and hi_votes > len(bands) / 2.0:
+        return dual["hi_mod"], dual["hi_tr"], "high"
+    return dual["mid_mod"], dual["mid_tr"], "mid"
 
 
 def analyze_high_bpm(
@@ -549,66 +599,78 @@ def analyze_high_bpm(
     audio: Optional[np.ndarray] = None,
     sr: int = HIGH_BPM_DEFAULT_SR,
     audio_info: Optional[AudioInfo] = None,
+    dual_envelopes: Optional[dict] = None,
     min_bpm: float = 200.0,
     max_bpm: float = 3000.0,
     win_sec: float = 2.0,
     hop_sec: float = 0.5,
-    n_fft: int = 65536,
+    n_fft: int = DEFAULT_WIN_NFFT,
     snr_threshold: float = 6.5,
     merge_tol: float = 0.03,
 ) -> HighBpmResult:
-    """Run the 200–3000 BPM High-BPM modulation-spectrum engine with agile short-window Extratone scan."""
-    if audio is None:
-        if not audio_path:
-            raise ValueError("必须提供 audio_path 或已解码的 audio 波形。")
-        audio, sr, audio_info = load_audio(audio_path, target_sr=HIGH_BPM_DEFAULT_SR)
+    """Run the 200–3000 BPM dual-band High-BPM modulation-spectrum engine."""
+    if dual_envelopes is None:
+        if audio is None:
+            if not audio_path:
+                raise ValueError("必须提供 audio_path 或已解码的 audio 波形。")
+            audio, sr, audio_info = load_audio(audio_path, target_sr=HIGH_BPM_DEFAULT_SR)
+        dual_envelopes = compute_dual_band_envelopes(audio, sr=sr, hop=HIGH_BPM_HOP)
 
-    duration = float(audio_info.duration) if audio_info is not None else len(audio) / float(sr)
+    mid_mod = dual_envelopes["mid_mod"]
+    hi_mod = dual_envelopes["hi_mod"]
+    env_sr = dual_envelopes["env_sr"]
+    high_band_active = bool(dual_envelopes["high_band_active"])
+
+    n_env = len(mid_mod)
+    duration = float(audio_info.duration) if audio_info is not None else n_env / float(env_sr)
     min_bpm = max(60.0, float(min_bpm))
     max_bpm = max(min_bpm + 10.0, min(6000.0, float(max_bpm)))
 
-    mod_env, transient_env, env_sr = compute_subms_envelope(audio, sr=sr, hop=HIGH_BPM_HOP)
-    n_env = len(mod_env)
-    global_rms = float(np.sqrt(np.mean(mod_env * mod_env))) + 1e-12
+    mid_global_rms = float(np.sqrt(np.mean(mid_mod * mid_mod))) + 1e-12
+    hi_global_rms = float(np.sqrt(np.mean(hi_mod * hi_mod))) + 1e-12 if hi_mod is not None else 1e-12
 
-    # Pass 1: Primary 2.0s sliding window across [min_bpm, max_bpm]
+    # Pass 1: Primary 2.0s sliding window (n_fft=16384), dual-band higher-SNR selection
     win_n = max(64, int(round(win_sec * env_sr)))
     hop_n = max(16, int(round(hop_sec * env_sr)))
 
     win_times: list[float] = []
     win_bpms: list[float] = []
     win_snrs: list[float] = []
-    raw_hits: list[tuple[float, float, float, float]] = []
+    raw_hits: list[tuple[float, float, float, float, str]] = []
 
     pos = 0
     while pos + int(win_n * 0.5) < n_env:
         end = min(n_env, pos + win_n)
-        seg = mod_env[pos:end]
+        m_seg = mid_mod[pos:end]
+        h_seg = hi_mod[pos:end] if hi_mod is not None else None
         t0 = pos / env_sr
         t1 = min(duration, end / env_sr)
         t_mid = 0.5 * (t0 + t1)
 
-        seg_rms = float(np.sqrt(np.mean(seg * seg)))
-        if len(seg) < int(1.0 * env_sr) or seg_rms < global_rms * 0.20:
+        m_rms = float(np.sqrt(np.mean(m_seg * m_seg)))
+        h_rms = float(np.sqrt(np.mean(h_seg * h_seg))) if h_seg is not None else 0.0
+        if len(m_seg) < int(1.0 * env_sr) or (m_rms < mid_global_rms * 0.20 and h_rms < hi_global_rms * 0.20):
             win_times.append(round(t_mid, 2))
             win_bpms.append(0.0)
             win_snrs.append(0.0)
             pos += hop_n
             continue
 
-        bpm, snr, is_valid = _estimate_window_bpm(seg, env_sr, min_bpm, max_bpm, n_fft=n_fft)
+        bpm, snr, is_valid, band = _estimate_dual_band_window(
+            m_seg, h_seg if h_rms >= hi_global_rms * 0.20 else None, env_sr, min_bpm, max_bpm, n_fft=n_fft
+        )
         win_times.append(round(t_mid, 2))
         win_bpms.append(bpm if is_valid else 0.0)
         win_snrs.append(snr if is_valid else 0.0)
 
         if is_valid and snr >= snr_threshold and min_bpm <= bpm <= max_bpm:
-            raw_hits.append((t0, t1, bpm, snr))
+            raw_hits.append((t0, t1, bpm, snr, band))
 
         pos += hop_n
 
     grouped = [g for g in _group_raw_hits(raw_hits, hop_sec, merge_tol) if (g["end_sec"] - g["start_sec"]) >= 1.5]
 
-    # Pass 2: Agile 1.0s short-window (hop 0.25s) scan for >= 900 BPM short Extratone bursts
+    # Pass 2: Agile 1.0s short-window (hop 0.25s, n_fft=16384) dual-band scan for >= 900 BPM bursts
     if max_bpm >= 900.0:
         short_min_bpm = max(900.0, min_bpm)
         s_win_sec = 1.0
@@ -617,27 +679,34 @@ def analyze_high_bpm(
         s_hop_n = max(16, int(round(s_hop_sec * env_sr)))
         short_snr_thresh = max(4.8, snr_threshold * 0.77)
 
-        short_hits: list[tuple[float, float, float, float]] = []
+        short_hits: list[tuple[float, float, float, float, str]] = []
         s_pos = 0
         while s_pos + s_win_n <= n_env:
-            s_seg = mod_env[s_pos : s_pos + s_win_n]
-            s_rms = float(np.sqrt(np.mean(s_seg * s_seg)))
-            if s_rms >= global_rms * 0.25:
-                s_bpm, s_snr, s_valid = _estimate_window_bpm(
-                    s_seg, env_sr, short_min_bpm, max_bpm, n_fft=n_fft
+            m_seg = mid_mod[s_pos : s_pos + s_win_n]
+            h_seg = hi_mod[s_pos : s_pos + s_win_n] if hi_mod is not None else None
+            m_rms = float(np.sqrt(np.mean(m_seg * m_seg)))
+            h_rms = float(np.sqrt(np.mean(h_seg * h_seg))) if h_seg is not None else 0.0
+            if m_rms >= mid_global_rms * 0.25 or h_rms >= hi_global_rms * 0.25:
+                s_bpm, s_snr, s_valid, s_band = _estimate_dual_band_window(
+                    m_seg,
+                    h_seg if h_rms >= hi_global_rms * 0.25 else None,
+                    env_sr,
+                    short_min_bpm,
+                    max_bpm,
+                    n_fft=n_fft,
                 )
                 if s_valid and s_snr >= short_snr_thresh and short_min_bpm <= s_bpm <= max_bpm:
-                    short_hits.append((s_pos / env_sr, min(duration, (s_pos + s_win_n) / env_sr), s_bpm, s_snr))
+                    short_hits.append(
+                        (s_pos / env_sr, min(duration, (s_pos + s_win_n) / env_sr), s_bpm, s_snr, s_band)
+                    )
             s_pos += s_hop_n
 
         short_grouped = _group_raw_hits(short_hits, s_hop_sec, merge_tol=0.04)
         for sg in short_grouped:
-            # Accept short burst if >= 1.0s and either >= 2 windows or peak SNR >= 5.2
             if (sg["end_sec"] - sg["start_sec"]) < 1.0:
                 continue
             if len(sg["snrs"]) < 2 and max(sg["snrs"]) < 5.2:
                 continue
-            # Check if already covered by an existing >= 900 BPM group
             covered = any(
                 float(np.median(g["bpms"])) >= 900.0
                 and not (sg["end_sec"] <= g["start_sec"] + 0.2 or sg["start_sec"] >= g["end_sec"] - 0.2)
@@ -648,16 +717,15 @@ def analyze_high_bpm(
 
     grouped.sort(key=lambda g: g["start_sec"])
 
-    # Refine each segment with long-baseline scan + pulse fill-rate disambiguation
     raw_segments: list[HighBpmSegment] = []
     for g in grouped:
         rough_bpm = float(np.median(g["bpms"]))
+        use_mod, use_tr, win_band = _pick_band_envelopes(dual_envelopes, g["bands"])
         refined_bpm, offset_ms, p85_ms, beat_count, fill_rate = _refine_segment_bpm_long_baseline(
-            mod_env, transient_env, env_sr, g["start_sec"], g["end_sec"], rough_bpm, min_bpm, max_bpm
+            use_mod, use_tr, env_sr, g["start_sec"], g["end_sec"], rough_bpm, min_bpm, max_bpm
         )
         peak_snr = round(float(max(g["snrs"])), 2)
         mean_snr = round(float(np.mean(g["snrs"])), 2)
-        # Use weighted SNR so short high-SNR bursts aren't overly penalized at edges
         eff_snr = round(0.6 * mean_snr + 0.4 * peak_snr, 2)
         raw_segments.append(
             HighBpmSegment(
@@ -669,13 +737,12 @@ def analyze_high_bpm(
                 p85_ms=p85_ms,
                 beat_count=beat_count,
                 fill_rate=fill_rate,
+                band=win_band,
             )
         )
 
-    # Enforce strict non-overlapping timeline on high-BPM segments
     segments = _enforce_non_overlapping_high_segments(raw_segments)
 
-    # Re-emit monotonic TimingPoints from cleaned segments
     timing_points: list[TimingPoint] = []
     for seg_obj in segments:
         bl_ms = 60000.0 / max(1.0, seg_obj.bpm)
@@ -700,18 +767,19 @@ def analyze_high_bpm(
         dominant_bpm = 0.0
 
     notes: list[str] = []
+    band_tag = "双频带 60–4000Hz + 4000–12000Hz" if high_band_active else "单频带 60–4000Hz"
     if qualified_hi:
         seg_desc = " · ".join(
-            f"{s.start_sec:.1f}s–{s.end_sec:.1f}s ({s.bpm:g} BPM, SNR {s.snr:.1f}, p85 {s.p85_ms:.1f}ms, offset {s.offset_ms:.1f}ms)"
+            f"{s.start_sec:.1f}s–{s.end_sec:.1f}s ({s.bpm:g} BPM, {s.band}, SNR {s.snr:.1f}, p85 {s.p85_ms:.1f}ms)"
             for s in qualified_hi[:6]
         )
         notes.append(
-            f"高速调制谱引擎（{min_bpm:g}–{max_bpm:g} BPM, 帧率 {env_sr:.1f} Hz / 0.73ms）："
+            f"高速调制谱引擎（{band_tag}，{min_bpm:g}–{max_bpm:g} BPM，帧率 {env_sr:.1f} Hz）："
             f"检出 {len(qualified_hi)} 段通过质量门控的 ≥300 BPM 高速脉冲（峰值 {peak_bpm:g} BPM）：{seg_desc}。"
         )
     else:
         notes.append(
-            f"高速调制谱引擎（{min_bpm:g}–{max_bpm:g} BPM）未检出通过质量门控的 ≥300 BPM 超高速段，已回退保留常规 V2 测速结果。"
+            f"高速调制谱引擎（{band_tag}，{min_bpm:g}–{max_bpm:g} BPM）未检出通过质量门控的 ≥300 BPM 超高速段，已回退保留常规 V2 测速结果。"
         )
 
     return HighBpmResult(
@@ -726,7 +794,187 @@ def analyze_high_bpm(
         peak_bpm=peak_bpm,
         dominant_bpm=dominant_bpm,
         notes=notes,
+        high_band_active=high_band_active,
     )
+
+
+def _residual_recheck_bad_segment(
+    seg: TempoSegment,
+    dual: dict,
+    min_bpm: float,
+    max_bpm: float,
+    snr_relaxed: float = 4.0,
+) -> list[HighBpmSegment]:
+    """Single-pass (non-recursive) residual high-BPM re-check on a high-p85 (>120ms) non-silent V2 segment.
+
+    Only returns candidates that satisfy: duration >= 1.5s, bpm >= 300, and p85_ms <= 35.0ms.
+    """
+    dur = seg.end_sec - seg.start_sec
+    if dur < 1.5:
+        return []
+
+    mid_mod = dual["mid_mod"]
+    hi_mod = dual["hi_mod"]
+    env_sr = dual["env_sr"]
+    i0 = max(0, int(round(seg.start_sec * env_sr)))
+    i1 = min(len(mid_mod), int(round(seg.end_sec * env_sr)))
+    if i1 - i0 < int(1.5 * env_sr):
+        return []
+
+    mid_global_rms = float(np.sqrt(np.mean(mid_mod * mid_mod))) + 1e-12
+    seg_rms = float(np.sqrt(np.mean(mid_mod[i0:i1] * mid_mod[i0:i1])))
+    if seg_rms < mid_global_rms * 0.25:
+        return []  # Quiet/silent section, do not force high-BPM
+
+    search_lo = max(300.0, float(min_bpm))
+    search_hi = max(search_lo + 10.0, float(max_bpm))
+    win_s = min(2.0, dur)
+    hop_s = 0.5
+    win_n = max(64, int(round(win_s * env_sr)))
+    hop_n = max(16, int(round(hop_s * env_sr)))
+
+    hits: list[tuple[float, float, float, float, str]] = []
+    pos = i0
+    while pos + int(win_n * 0.75) <= i1:
+        end = min(i1, pos + win_n)
+        m_sub = mid_mod[pos:end]
+        h_sub = hi_mod[pos:end] if hi_mod is not None else None
+        bpm, snr, ok, band = _estimate_dual_band_window(
+            m_sub, h_sub, env_sr, search_lo, search_hi, n_fft=DEFAULT_WIN_NFFT
+        )
+        if ok and snr >= snr_relaxed and search_lo <= bpm <= search_hi:
+            hits.append((pos / env_sr, end / env_sr, bpm, snr, band))
+        pos += hop_n
+
+    if not hits:
+        return []
+
+    grouped = _group_raw_hits(hits, hop_s, merge_tol=0.04)
+    accepted: list[HighBpmSegment] = []
+    for g in grouped:
+        if (g["end_sec"] - g["start_sec"]) < 1.5:
+            continue
+        rough_bpm = float(np.median(g["bpms"]))
+        use_mod, use_tr, win_band = _pick_band_envelopes(dual, g["bands"])
+        refined_bpm, offset_ms, p85_ms, beat_count, fill_rate = _refine_segment_bpm_long_baseline(
+            use_mod, use_tr, env_sr, g["start_sec"], g["end_sec"], rough_bpm, search_lo, search_hi
+        )
+        # Strict acceptance gate: p85 <= 35ms and bpm >= 300
+        if refined_bpm >= 300.0 and p85_ms <= 35.0:
+            accepted.append(
+                HighBpmSegment(
+                    start_sec=round(g["start_sec"], 2),
+                    end_sec=round(g["end_sec"], 2),
+                    bpm=refined_bpm,
+                    snr=round(float(np.mean(g["snrs"])), 2),
+                    offset_ms=offset_ms,
+                    p85_ms=p85_ms,
+                    beat_count=beat_count,
+                    fill_rate=fill_rate,
+                    band=win_band,
+                )
+            )
+
+    return _enforce_non_overlapping_high_segments(accepted)
+
+
+def _carve_and_insert_overrides(
+    base_segments: list[TempoSegment],
+    override_segs: list[HighBpmSegment],
+) -> list[TempoSegment]:
+    carved: list[TempoSegment] = list(base_segments)
+    for hs in override_segs:
+        next_base: list[TempoSegment] = []
+        for bs in carved:
+            if bs.end_sec <= hs.start_sec + 0.02 or bs.start_sec >= hs.end_sec - 0.02:
+                next_base.append(bs)
+                continue
+            if bs.start_sec < hs.start_sec - 0.8:
+                left_dur = hs.start_sec - bs.start_sec
+                left_beats = max(1, int(round(left_dur * bs.mean_bpm / 60.0)))
+                next_base.append(
+                    TempoSegment(
+                        start_sec=round(bs.start_sec, 2),
+                        end_sec=round(hs.start_sec, 2),
+                        start_bpm=bs.start_bpm,
+                        end_bpm=bs.mean_bpm if bs.segment_type == "constant" else bs.end_bpm,
+                        mean_bpm=bs.mean_bpm,
+                        offset_ms=bs.offset_ms,
+                        segment_type=bs.segment_type,
+                        beat_count=left_beats,
+                        p85_ms=bs.p85_ms,
+                        low_confidence=bs.low_confidence,
+                    )
+                )
+            if bs.end_sec > hs.end_sec + 0.8:
+                right_dur = bs.end_sec - hs.end_sec
+                right_beats = max(1, int(round(right_dur * bs.mean_bpm / 60.0)))
+                period = 60.0 / max(1.0, bs.mean_bpm)
+                phase_sec = (bs.offset_ms / 1000.0) % period
+                k_r = math.ceil((hs.end_sec - phase_sec) / period)
+                right_off_ms = round(max(hs.end_sec, k_r * period + phase_sec) * 1000.0, 1)
+                next_base.append(
+                    TempoSegment(
+                        start_sec=round(hs.end_sec, 2),
+                        end_sec=round(bs.end_sec, 2),
+                        start_bpm=bs.mean_bpm if bs.segment_type == "constant" else bs.start_bpm,
+                        end_bpm=bs.end_bpm,
+                        mean_bpm=bs.mean_bpm,
+                        offset_ms=right_off_ms,
+                        segment_type=bs.segment_type,
+                        beat_count=right_beats,
+                        p85_ms=bs.p85_ms,
+                        low_confidence=bs.low_confidence,
+                    )
+                )
+        carved = next_base
+
+    fused: list[TempoSegment] = list(carved)
+    for hs in override_segs:
+        fused.append(
+            TempoSegment(
+                start_sec=hs.start_sec,
+                end_sec=hs.end_sec,
+                start_bpm=hs.bpm,
+                end_bpm=hs.bpm,
+                mean_bpm=hs.bpm,
+                offset_ms=hs.offset_ms,
+                segment_type="high_bpm",
+                beat_count=hs.beat_count,
+                p85_ms=hs.p85_ms,
+                low_confidence=False,
+            )
+        )
+    return _enforce_non_overlapping_v2_segments(fused)
+
+
+def _tag_breaks_and_low_confidence(segments: list[TempoSegment]) -> tuple[int, int]:
+    """Explicitly tag short isolated breaks between similar high-BPM segments and p85 > 120ms low-confidence segments."""
+    break_count = 0
+    low_conf_count = 0
+
+    for i in range(1, len(segments) - 1):
+        prev = segments[i - 1]
+        curr = segments[i]
+        nxt = segments[i + 1]
+        dur = curr.end_sec - curr.start_sec
+        if curr.segment_type != "high_bpm" and dur < 2.0 and curr.beat_count <= 4:
+            both_high = (
+                (prev.segment_type == "high_bpm" or prev.mean_bpm >= 300.0)
+                and (nxt.segment_type == "high_bpm" or nxt.mean_bpm >= 300.0)
+            )
+            similar_bpm = abs(prev.mean_bpm - nxt.mean_bpm) / max(1.0, prev.mean_bpm) <= 0.08
+            if both_high and similar_bpm:
+                curr.segment_type = "break"
+                curr.low_confidence = False
+                break_count += 1
+
+    for seg in segments:
+        if seg.segment_type != "break" and seg.p85_ms > 120.0:
+            seg.low_confidence = True
+            low_conf_count += 1
+
+    return break_count, low_conf_count
 
 
 def _synthesize_segment_beats(start_sec: float, end_sec: float, offset_ms: float, bpm: float) -> tuple[list[float], list[float]]:
@@ -749,8 +997,10 @@ def fuse_high_bpm_into_v2(
     high_res: HighBpmResult,
     duration: float,
     override_min_bpm: float = 300.0,
+    dual_envelopes: Optional[dict] = None,
 ) -> VariableTempoResult:
-    """Fuse quality-gated >= 300 BPM segments into regular V2 VariableTempoResult with strict non-overlapping timeline."""
+    """Fuse quality-gated >= 300 BPM segments into V2, run single-pass residual re-check on p85 > 120ms bad segments,
+    enforce strict non-overlapping timeline, and tag breaks & low-confidence segments."""
     override_segs = [
         s for s in high_res.segments
         if s.bpm >= override_min_bpm and _passes_high_bpm_quality_gate(s)
@@ -760,15 +1010,43 @@ def fuse_high_bpm_into_v2(
     if not override_segs and base_v2 is None:
         override_segs = _enforce_non_overlapping_high_segments(list(high_res.segments))
 
+    base_segs = list(base_v2.segments) if (base_v2 and base_v2.segments) else []
+    fused_segments = _carve_and_insert_overrides(base_segs, override_segs) if override_segs else _enforce_non_overlapping_v2_segments(base_segs)
+
+    # Single-pass residual re-check on high-p85 (> 120 ms) non-silent V2 segments (no recursion)
+    residual_recovered: list[HighBpmSegment] = []
+    if dual_envelopes is not None:
+        for seg in list(fused_segments):
+            if seg.segment_type != "high_bpm" and seg.p85_ms > 120.0 and (seg.end_sec - seg.start_sec) >= 1.5:
+                rec = _residual_recheck_bad_segment(
+                    seg,
+                    dual_envelopes,
+                    min_bpm=max(override_min_bpm, high_res.min_bpm),
+                    max_bpm=high_res.max_bpm,
+                    snr_relaxed=4.0,
+                )
+                residual_recovered.extend(rec)
+
+        if residual_recovered:
+            residual_recovered = _enforce_non_overlapping_high_segments(residual_recovered)
+            fused_segments = _carve_and_insert_overrides(fused_segments, residual_recovered)
+            override_segs = _enforce_non_overlapping_high_segments(override_segs + residual_recovered)
+
+    # Explicit tagging for short isolated breaks & low-confidence (p85 > 120ms) segments
+    break_count, low_conf_count = _tag_breaks_and_low_confidence(fused_segments)
+
     if not override_segs:
         if base_v2 is not None:
+            notes = list(base_v2.notes) + list(high_res.notes)
+            if low_conf_count:
+                notes.append(f"低置信度提示：共 {low_conf_count} 段 p85 > 120ms（已标为不可靠/需人工复核）。")
             return VariableTempoResult(
                 is_variable=base_v2.is_variable,
                 tempo_mode=base_v2.tempo_mode,
                 bpm_min=base_v2.bpm_min,
                 bpm_max=base_v2.bpm_max,
                 bpm_median=base_v2.bpm_median,
-                segments=_enforce_non_overlapping_v2_segments(list(base_v2.segments)),
+                segments=fused_segments,
                 timing_points=list(base_v2.timing_points),
                 beat_times_sec=list(base_v2.beat_times_sec),
                 beat_bpms=list(base_v2.beat_bpms),
@@ -776,7 +1054,7 @@ def fuse_high_bpm_into_v2(
                 viterbi_bpms=list(base_v2.viterbi_bpms),
                 ramp_model=base_v2.ramp_model,
                 backend=f"{base_v2.backend} + high_bpm_scan",
-                notes=list(base_v2.notes) + list(high_res.notes),
+                notes=notes,
             )
         return VariableTempoResult(
             is_variable=False,
@@ -794,70 +1072,6 @@ def fuse_high_bpm_into_v2(
             backend="high_bpm_mod_fft",
             notes=list(high_res.notes),
         )
-
-    # Carve out intervals occupied by quality-gated override_segs from base_v2
-    carved_base: list[TempoSegment] = list(base_v2.segments) if (base_v2 and base_v2.segments) else []
-    for hs in override_segs:
-        next_base: list[TempoSegment] = []
-        for bs in carved_base:
-            if bs.end_sec <= hs.start_sec + 0.02 or bs.start_sec >= hs.end_sec - 0.02:
-                next_base.append(bs)
-                continue
-            if bs.start_sec < hs.start_sec - 0.8:
-                left_dur = hs.start_sec - bs.start_sec
-                left_beats = max(1, int(round(left_dur * bs.mean_bpm / 60.0)))
-                next_base.append(
-                    TempoSegment(
-                        start_sec=round(bs.start_sec, 2),
-                        end_sec=round(hs.start_sec, 2),
-                        start_bpm=bs.start_bpm,
-                        end_bpm=bs.mean_bpm if bs.segment_type == "constant" else bs.end_bpm,
-                        mean_bpm=bs.mean_bpm,
-                        offset_ms=bs.offset_ms,
-                        segment_type=bs.segment_type,
-                        beat_count=left_beats,
-                        p85_ms=bs.p85_ms,
-                    )
-                )
-            if bs.end_sec > hs.end_sec + 0.8:
-                right_dur = bs.end_sec - hs.end_sec
-                right_beats = max(1, int(round(right_dur * bs.mean_bpm / 60.0)))
-                period = 60.0 / max(1.0, bs.mean_bpm)
-                phase_sec = (bs.offset_ms / 1000.0) % period
-                k_r = math.ceil((hs.end_sec - phase_sec) / period)
-                right_off_ms = round(max(hs.end_sec, k_r * period + phase_sec) * 1000.0, 1)
-                next_base.append(
-                    TempoSegment(
-                        start_sec=round(hs.end_sec, 2),
-                        end_sec=round(bs.end_sec, 2),
-                        start_bpm=bs.mean_bpm if bs.segment_type == "constant" else bs.start_bpm,
-                        end_bpm=bs.end_bpm,
-                        mean_bpm=bs.mean_bpm,
-                        offset_ms=right_off_ms,
-                        segment_type=bs.segment_type,
-                        beat_count=right_beats,
-                        p85_ms=bs.p85_ms,
-                    )
-                )
-        carved_base = next_base
-
-    fused_segments: list[TempoSegment] = list(carved_base)
-    for hs in override_segs:
-        fused_segments.append(
-            TempoSegment(
-                start_sec=hs.start_sec,
-                end_sec=hs.end_sec,
-                start_bpm=hs.bpm,
-                end_bpm=hs.bpm,
-                mean_bpm=hs.bpm,
-                offset_ms=hs.offset_ms,
-                segment_type="high_bpm",
-                beat_count=hs.beat_count,
-                p85_ms=hs.p85_ms,
-            )
-        )
-    # Final strict non-overlapping pass across all fused segments
-    fused_segments = _enforce_non_overlapping_v2_segments(fused_segments)
 
     # Rebuild unified TimingPoints chronologically with strictly monotonic time_ms
     base_tps = list(base_v2.timing_points) if base_v2 else []
@@ -904,7 +1118,6 @@ def fuse_high_bpm_into_v2(
     dedup_tps: list[TimingPoint] = []
     for tp in fused_tps:
         if dedup_tps and tp.time_ms <= dedup_tps[-1].time_ms + 5.0:
-            # Prefer high-BPM redline if colliding within 5 ms
             if tp.bpm >= override_min_bpm and dedup_tps[-1].bpm < override_min_bpm:
                 dedup_tps[-1] = tp
             continue
@@ -961,7 +1174,7 @@ def fuse_high_bpm_into_v2(
     bpm_max = round(max(seg_bpms), 2) if seg_bpms else 0.0
     bpm_median = round(float(np.median(v_bpms)), 2) if v_bpms else round(float(np.median(seg_bpms)), 2)
 
-    has_normal = any(s.segment_type != "high_bpm" for s in fused_segments)
+    has_normal = any(s.segment_type not in ("high_bpm", "break") for s in fused_segments)
     if has_normal:
         tempo_mode = "高速混合变速 (High-BPM Hybrid)"
         is_variable = True
@@ -974,11 +1187,22 @@ def fuse_high_bpm_into_v2(
 
     notes: list[str] = []
     notes.extend(high_res.notes)
+    if residual_recovered:
+        rec_desc = " · ".join(
+            f"{r.start_sec:.1f}s–{r.end_sec:.1f}s ({r.bpm:g} BPM, {r.band}, p85 {r.p85_ms:.1f}ms)"
+            for r in residual_recovered
+        )
+        notes.append(f"残差复检救回 {len(residual_recovered)} 段高 p85 坏段为高速段：{rec_desc}。")
     if base_v2:
         notes.append(
-            f"混合曲融合：保留常规 V2 基底段落（{sum(1 for s in fused_segments if s.segment_type != 'high_bpm')} 段），"
+            f"混合曲融合：保留常规 V2 基底段落（{sum(1 for s in fused_segments if s.segment_type not in ('high_bpm', 'break'))} 段），"
             f"精确覆盖 {len(override_segs)} 段通过质量门控的 ≥{override_min_bpm:g} BPM 超高速段，共生成 {len(dedup_tps)} 条严格单调递增红线。"
         )
+    if break_count:
+        notes.append(f"停顿过渡标注：检出 {break_count} 处夹在相近高速段间的极短低速断点（已标为 `停顿过渡`，制谱时勿误当变速红线）。")
+    if low_conf_count:
+        notes.append(f"低置信度标注：共 {low_conf_count} 段 `p85 > 120ms`（已标为 `不可靠(需人工)`，可能为 Glitch/无拍过渡段）。")
+    if base_v2:
         notes.extend(base_v2.notes)
 
     return VariableTempoResult(
@@ -994,6 +1218,6 @@ def fuse_high_bpm_into_v2(
         viterbi_times_sec=v_times,
         viterbi_bpms=v_bpms,
         ramp_model=None,
-        backend="high_bpm_mod_fft + dp_tempogram" if base_v2 else "high_bpm_mod_fft",
+        backend="high_bpm_dual_band + dp_tempogram" if base_v2 else "high_bpm_dual_band",
         notes=notes,
     )
