@@ -26,11 +26,22 @@ def format_markdown_summary(
     v4: Optional[RhythmGameResult] = None,
     quality: Optional[AudioQualityResult] = None,
     html_path: str | None = None,
+    high_bpm_mode: bool = False,
 ) -> str:
     info = v1.audio_info
     dur_m = int(info["duration"] // 60)
     dur_s = int(info["duration"] % 60)
     lines: list[str] = []
+
+    if high_bpm_mode:
+        has_high_seg = bool(
+            v2 and any(s.segment_type == "high_bpm" and s.mean_bpm >= 300.0 for s in v2.segments)
+        )
+        if not has_high_seg:
+            lines.append(
+                "> 提示：本曲未检测到高置信度 ≥300 BPM 超高速脉冲，已回退保留常规 V2 结果；常规曲目建议改用 `analyze_song` 以获得更高常规精度。"
+            )
+            lines.append("")
 
     if v2 and v2.is_variable:
         lines.append(
@@ -130,6 +141,10 @@ def format_markdown_summary(
             lines.append(f"- {n}")
     for n in v1.notes:
         lines.append(f"- {n}")
+    if (not high_bpm_mode) and v4 and v4.extratone_sections:
+        lines.append(
+            f"- 检测到强 Extratone / 超高速脉冲（最高 ~{v4.max_extratone_bpm:.0f} BPM），如需获取真实高速段 BPM 与红线，建议改用 `analyze_high_bpm` 工具重新分析。"
+        )
 
     if html_path:
         lines.append(f"\n交互式 HTML 核验台（支持 osu! / Phigros RPE / Malody / StepMania 一键导出）：`{html_path}`")
@@ -326,7 +341,17 @@ def main(argv: list[str] | None = None) -> int:
             payload["high_bpm"] = high_res.to_dict()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(format_markdown_summary(v1, v2=v2, v3=v3, v4=v4, quality=quality, html_path=html_path))
+        print(
+            format_markdown_summary(
+                v1,
+                v2=v2,
+                v3=v3,
+                v4=v4,
+                quality=quality,
+                html_path=html_path,
+                high_bpm_mode=args.high_bpm,
+            )
+        )
     return 0
 
 

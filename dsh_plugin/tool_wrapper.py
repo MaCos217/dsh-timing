@@ -103,7 +103,9 @@ def dsh_analyze_song(
         enable_v3=enable_v3,
         enable_v4=enable_v4,
     )
-    summary_md = format_markdown_summary(v1, v2=v2, v3=v3, v4=v4, quality=quality, html_path=html_path)
+    summary_md = format_markdown_summary(
+        v1, v2=v2, v3=v3, v4=v4, quality=quality, html_path=html_path, high_bpm_mode=False
+    )
     metrics = _build_metrics(v1, v2, v3, v4, quality)
 
     return {
@@ -139,7 +141,9 @@ def dsh_analyze_high_bpm(
         min_bpm=min_bpm,
         max_bpm=max_bpm,
     )
-    summary_md = format_markdown_summary(v1, v2=v2, v3=v3, v4=v4, quality=quality, html_path=html_path)
+    summary_md = format_markdown_summary(
+        v1, v2=v2, v3=v3, v4=v4, quality=quality, html_path=html_path, high_bpm_mode=True
+    )
     metrics = _build_metrics(v1, v2, v3, v4, quality, high_res=high_res)
 
     return {
