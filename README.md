@@ -9,7 +9,7 @@
 - **超高速 BPM 引擎（`analyze_high_bpm`，200–3000 BPM）**：专为 Speedcore / Splittercore / Extratone / *Hello (BPM) 2024* 类混合整活曲设计，基于 44.1kHz 双频带亚毫秒包络（60–4000 Hz + 4000–12000 Hz 高频瞬态，抗砖墙限幅）调制谱、短窗爆发补抓、高 p85 坏段单层残差复检与相位折叠，精确融合 ≥300 BPM 高速段至常规 V2 基底，并自动标注 `停顿过渡` 与 `不可靠(需人工)` 段落。
 - **音游制谱套件（V4）**：拍号与摇摆度（Swing）、1/1–1/6 细分占比、NPS 起音密度、高能爆发段、三连音预警段、骤停（Stop Gimmick）检测、Extratone 脉冲段。
 - **曲风与预览点推荐（V3）**：14 类曲风倾向、曲式能量分段与自动推荐 `PreviewTime`（自动填入 `.osu` 模板）。
-- **离线交互式 HTML 核验台**：Gemini Neon 暗色工业风界面，内置波形缩放/拖拽/悬停读数、同步节拍器、A/B 循环、Tap BPM、三频段参考叠加（底鼓/人声/军鼓），一键导出 **osu! / Phigros (RPE) / Malody (.mc) / StepMania (.sm)** 及空白 `.osu` 模板。
+- **离线交互式 HTML 核验台**：克制暗黑工程风 + Gemini Neon 精密点缀，采用无重框 Hero + 折叠诊断条 + 四视图胶囊分段导航（波形核验 / 分段变速与红线 / 制谱参数 / 音质与结构），支持 osu!lazer 时间尺、滚轮缩放/拖拽平移/安静待播指针、超高速对数速度曲线、三频段参考叠加、同步节拍器、A/B 循环、Tap BPM、打印/保存 PDF，以及一键导出 **osu! / Phigros (RPE) / Malody (.mc) / StepMania (.sm)** 与空白 `.osu` 模板。
 - **内置 `/timing` 技能**：在 DeepSeek Harness 输入框中直接输入 `/timing <音频路径>` 即可呼出音游制谱分析工作流，常规曲自动调用 `analyze_song`，超高速 / Extratone 曲自动路由至 `analyze_high_bpm`，输出制谱参数与离线 HTML 核验台。
 
 ## 前置依赖
