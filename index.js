@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -362,7 +364,155 @@ async function runPythonWrapper(audioPath, outputDir, { highBpm = false, autoHig
   })
 }
 
+const PREVIEW_WHITELIST = new Map()
+const PREVIEW_MAX_ENTRIES = 64
+let previewServer = null
+let previewServerPort = null
+let previewServerPromise = null
+let exitHookRegistered = false
+
+export function closePreviewServer() {
+  if (previewServer) {
+    try {
+      previewServer.close()
+    } catch {
+      // ignore close error
+    }
+  }
+  previewServer = null
+  previewServerPort = null
+  previewServerPromise = null
+  PREVIEW_WHITELIST.clear()
+}
+
+function ensurePreviewServer() {
+  if (previewServer && previewServerPort) {
+    return Promise.resolve(previewServerPort)
+  }
+  if (previewServerPromise) {
+    return previewServerPromise
+  }
+
+  previewServerPromise = new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const method = (req.method || 'GET').toUpperCase()
+      if (method !== 'GET' && method !== 'HEAD') {
+        res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Method Not Allowed')
+        return
+      }
+
+      let pathname = ''
+      try {
+        pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Bad Request')
+        return
+      }
+
+      const match = pathname.match(/^\/r\/([a-f0-9]{12,24})\/[^/]+\.html$/i)
+      if (!match) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Not Found')
+        return
+      }
+
+      const targetPath = PREVIEW_WHITELIST.get(match[1])
+      if (!targetPath || !existsSync(targetPath)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Report Not Found')
+        return
+      }
+
+      try {
+        const htmlBuf = readFileSync(targetPath)
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': htmlBuf.byteLength,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        })
+        if (method === 'HEAD') {
+          res.end()
+        } else {
+          res.end(htmlBuf)
+        }
+      } catch {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Failed to Read Report')
+      }
+    })
+
+    server.once('error', (err) => {
+      previewServerPromise = null
+      reject(err)
+    })
+
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      previewServer = server
+      previewServerPort = typeof addr === 'object' && addr ? addr.port : null
+      server.unref()
+      if (!exitHookRegistered) {
+        exitHookRegistered = true
+        process.once('exit', closePreviewServer)
+      }
+      resolve(previewServerPort)
+    })
+  })
+
+  return previewServerPromise
+}
+
+export async function registerPreviewReport(htmlPath) {
+  if (!htmlPath) return null
+  const absPath = path.resolve(htmlPath)
+  if (!existsSync(absPath)) return null
+
+  const port = await ensurePreviewServer()
+  let id = null
+  for (const [existingId, existingPath] of PREVIEW_WHITELIST.entries()) {
+    if (existingPath === absPath) {
+      id = existingId
+      break
+    }
+  }
+  if (!id) {
+    id = randomBytes(8).toString('hex')
+    PREVIEW_WHITELIST.set(id, absPath)
+    if (PREVIEW_WHITELIST.size > PREVIEW_MAX_ENTRIES) {
+      const oldestKey = PREVIEW_WHITELIST.keys().next().value
+      if (oldestKey) PREVIEW_WHITELIST.delete(oldestKey)
+    }
+  }
+
+  const encodedName = encodeURIComponent(path.basename(absPath))
+  return `http://127.0.0.1:${port}/r/${id}/${encodedName}`
+}
+
+async function formatToolResponse(parsed) {
+  let previewUrl = null
+  try {
+    previewUrl = await registerPreviewReport(parsed.html_report_path)
+  } catch {
+    previewUrl = null
+  }
+
+  const lines = []
+  if (previewUrl) {
+    lines.push(`preview_url: ${previewUrl}`)
+  }
+  lines.push(`html_path: ${parsed.html_report_path}`)
+  lines.push(`json_path: ${parsed.json_report_path}`)
+  lines.push('')
+  lines.push(parsed.summary_markdown)
+  return lines.join('\n')
+}
+
 export function apply(ctx) {
+  ctx.on?.('dispose', closePreviewServer)
+
   ctx.tools.register(defineTool({
     name: 'analyze_song',
     description:
@@ -399,12 +549,7 @@ export function apply(ctx) {
       try {
         const { stdout } = await runPythonWrapper(audioPath, outputDir, { autoHighBpm })
         const parsed = JSON.parse(stdout)
-        return [
-          parsed.summary_markdown,
-          '',
-          `离线交互式核验台 HTML: ${parsed.html_report_path}`,
-          `结构化数据 JSON: ${parsed.json_report_path}`,
-        ].join('\n')
+        return await formatToolResponse(parsed)
       } catch (err) {
         const detail = formatExecError(err)
         throw new Error(
@@ -460,12 +605,7 @@ export function apply(ctx) {
           maxBpm: Number.isFinite(maxBpm) ? maxBpm : undefined,
         })
         const parsed = JSON.parse(stdout)
-        return [
-          parsed.summary_markdown,
-          '',
-          `离线交互式核验台 HTML: ${parsed.html_report_path}`,
-          `结构化数据 JSON: ${parsed.json_report_path}`,
-        ].join('\n')
+        return await formatToolResponse(parsed)
       } catch (err) {
         const detail = formatExecError(err)
         throw new Error(
