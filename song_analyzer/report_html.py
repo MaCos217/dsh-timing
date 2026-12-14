@@ -759,6 +759,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .badge.high { color: var(--danger); background: rgba(248, 113, 113, 0.10); border: 1px solid rgba(248, 113, 113, 0.26); }
   .badge.warn { color: var(--warn); background: rgba(251, 191, 36, 0.12); border: 1px solid rgba(251, 191, 36, 0.30); }
   .badge.brk { color: #94a3b8; background: rgba(148, 163, 184, 0.10); border: 1px solid rgba(148, 163, 184, 0.24); }
+  .badge.pulse { color: #94a3b8; background: rgba(129, 140, 248, 0.08); border: 1px solid rgba(129, 140, 248, 0.22); margin-left: 6px; font-family: var(--mono); }
+  .export-chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--well);
+    color: var(--text-2);
+    font: 500 11.5px/1 var(--sans);
+    cursor: pointer;
+    user-select: none;
+  }
+  .export-chk:hover { border-color: var(--border-hi); color: var(--text); }
+  .export-chk input { accent-color: var(--accent); margin: 0; cursor: pointer; }
 
   /* ---------- Analytical Bars & Tags ---------- */
   .bar-row { margin-bottom: 12px; }
@@ -1087,6 +1104,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <option value="0.01">抽稀: ±1.0%</option>
             <option value="0.02">抽稀: ±2.0%</option>
           </select>
+          <label class="export-chk" title="勾选后将相邻的整数倍同脉冲拍层切换归并到基准拍层红线">
+            <input type="checkbox" id="chkMergePulse" onchange="updateExportBox()" />
+            合并同脉冲拍层
+          </label>
           <span class="count-pill" id="exportPointCount"></span>
         </div>
         <div class="export-right no-print">
@@ -1662,9 +1683,12 @@ function renderSegments() {
     } else {
       badge = '<span class="badge rec">恒速</span>';
     }
+    const pulseBadge = (s.same_pulse_as_prev && s.pulse_ratio_label)
+      ? `<span class="badge pulse" title="与上一段落为简单整倍拍层关系，可能为拍层切换而非真实变速">${s.pulse_ratio_label}</span>`
+      : '';
     tr.innerHTML = `
       <td>${fmtTime(s.start_sec)} – ${fmtTime(s.end_sec)} <span style="color:var(--muted)">(${s.start_sec}s)</span></td>
-      <td>${badge}</td>
+      <td>${badge}${pulseBadge}</td>
       <td>${s.start_bpm} → ${s.end_bpm}</td>
       <td>${s.mean_bpm}</td>
       <td>${Number(s.offset_ms).toFixed(1)}</td>
@@ -1715,10 +1739,25 @@ function setExportTab(tab) {
 
 function buildDynamicPoints() {
   if (useV2Mode && V2 && V2.timing_points.length > 0) {
-    return V2.timing_points.map(tp => ({
-      t_ms: Math.max(0, tp.time_ms + v2ShiftMs),
-      bpm: tp.bpm,
-    }));
+    const mergeChk = document.getElementById('chkMergePulse');
+    const mergePulse = Boolean(mergeChk && mergeChk.checked);
+    const segs = V2.segments || [];
+    const pts = [];
+    for (let i = 0; i < V2.timing_points.length; i++) {
+      const tp = V2.timing_points[i];
+      if (mergePulse && pts.length > 0 && segs.length > 0) {
+        const tSec = tp.time_ms / 1000.0;
+        const matchedSeg = segs.find(s => tSec >= s.start_sec - 0.15 && tSec <= s.end_sec + 0.05);
+        if (matchedSeg && matchedSeg.same_pulse_as_prev) {
+          continue;
+        }
+      }
+      pts.push({
+        t_ms: Math.max(0, tp.time_ms + v2ShiftMs),
+        bpm: tp.bpm,
+      });
+    }
+    return pts.length ? pts : [{ t_ms: Math.max(0, V2.timing_points[0].time_ms + v2ShiftMs), bpm: V2.timing_points[0].bpm }];
   }
   return [{ t_ms: Math.max(0, activeOffsetMs), bpm: activeBpm }];
 }
@@ -2649,6 +2688,7 @@ def generate_html_report(
     title = html.escape(v1_result.audio_info.get("filename", "Audio Track"))
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     payload = {
+        "primary_source": "v2" if (v2_result and v2_result.is_variable) else "v1",
         "v1": v1_result.to_dict(),
         "v2": v2_result.to_dict() if v2_result else None,
         "v3": v3_result.to_dict() if v3_result else None,

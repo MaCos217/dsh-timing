@@ -339,7 +339,7 @@ async function resolvePythonRuntime() {
   return ensurePrivateVenv(usableCandidates)
 }
 
-async function runPythonWrapper(audioPath, outputDir, { highBpm = false, minBpm, maxBpm } = {}) {
+async function runPythonWrapper(audioPath, outputDir, { highBpm = false, autoHighBpm = true, minBpm, maxBpm } = {}) {
   const [bin, prefix] = await resolvePythonRuntime()
   const scriptArgs = [WRAPPER_SCRIPT, audioPath]
   if (outputDir) {
@@ -353,6 +353,8 @@ async function runPythonWrapper(audioPath, outputDir, { highBpm = false, minBpm,
     if (maxBpm !== undefined && maxBpm !== null) {
       scriptArgs.push('--max-bpm', String(maxBpm))
     }
+  } else if (autoHighBpm === false) {
+    scriptArgs.push('--no-auto-high-bpm')
   }
   return execFileAsync(bin, [...prefix, ...scriptArgs], {
     cwd: __dirname,
@@ -364,7 +366,7 @@ export function apply(ctx) {
   ctx.tools.register(defineTool({
     name: 'analyze_song',
     description:
-      'Analyze an audio file for rhythm-game mapping and music production: steady BPM, exact offset, variable tempo timing points, meter/swing/subdivision, NPS bursts, triplet & stop gimmicks, genre & PreviewTime recommendation, and generate a self-contained offline interactive HTML workbench. If this is the user\'s first time running the plugin, briefly tell them before calling this tool that first run will auto-configure a private Python environment using the fastest PyPI mirror (about 15–30 seconds).',
+      'Analyze an audio file for rhythm-game mapping and music production: steady BPM, exact offset, variable tempo timing points, built-in midband modulation auto-routing to 200–3000 BPM high-BPM hybrid mode when ultra-fast Speedcore/Extratone pulses are detected, meter/swing/subdivision, NPS bursts, triplet & stop gimmicks, genre & PreviewTime recommendation, and generate a self-contained offline interactive HTML workbench. If this is the user\'s first time running the plugin, briefly tell them before calling this tool that first run will auto-configure a private Python environment using the fastest PyPI mirror (about 15–30 seconds).',
     parameters: {
       audio_path: {
         type: 'string',
@@ -374,6 +376,10 @@ export function apply(ctx) {
       output_dir: {
         type: 'string',
         description: 'Optional directory to save the generated HTML workbench and JSON report. Defaults to the audio file directory.',
+      },
+      auto_high_bpm: {
+        type: 'boolean',
+        description: 'Optional toggle for automatic midband modulation routing to high-BPM hybrid mode (defaults to true). Set to false to strictly stay in regular mode.',
       },
     },
     output: {
@@ -388,9 +394,10 @@ export function apply(ctx) {
         throw new Error(`Audio file not found or unreadable: ${audioPath}`)
       }
       const outputDir = args.output_dir ? path.resolve(args.output_dir) : undefined
+      const autoHighBpm = args.auto_high_bpm !== false
 
       try {
-        const { stdout } = await runPythonWrapper(audioPath, outputDir)
+        const { stdout } = await runPythonWrapper(audioPath, outputDir, { autoHighBpm })
         const parsed = JSON.parse(stdout)
         return [
           parsed.summary_markdown,

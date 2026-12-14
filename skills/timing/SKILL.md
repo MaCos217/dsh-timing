@@ -12,11 +12,13 @@ whenToUse: 当用户使用 /timing 呼出，或要求分析音频的 BPM、Offse
 
 ## 工具路由指引
 
-- **常规曲目**：默认调用 `analyze_song`。
-- **超高速 / 混合整活曲**：满足以下任意条件时，调用 `analyze_high_bpm`（可选传入 `min_bpm`、`max_bpm`，默认 `200`–`3000`）：
-  1. 用户明确提到超高速曲、Speedcore、Splittercore、Extratone 或 BPM > 300；
-  2. 曲名或文件名包含超高 BPM 提示（如 `2024`、`1000 BPM`、`Extratone` 等）；
-  3. 常规 `analyze_song` 报告检测到强 Extratone 脉冲预警，需要生成真实高速段 BPM 与红线时。
+- **默认首选 `analyze_song`（内置音频级自动探针路由）**：
+  - `analyze_song` 现已内置百毫秒级中频调制谱探针（`auto_high_bpm=true` 默认开启），无需仅靠文件名或二次调用猜工具：
+    - 探针检出 `≥900 BPM` 调制主峰时，一次调用自动升级为高速混合管线；
+    - 探针处于 `700–900 BPM` 缓冲带时，若常规置信度低或触发 Extratone 预警也会在同一次调用内自动升级；
+    - `<700 BPM` 的常规曲稳走常规管线，不误触发高速引擎。
+- **显式强制高速模式 `analyze_high_bpm`**：
+  - 向后兼容保留；当需要自定义 `min_bpm` / `max_bpm` 搜索边界（默认 `200`–`3000`）或强制跳过常规探针直接运行高速引擎时使用。
 
 ## 执行步骤
 

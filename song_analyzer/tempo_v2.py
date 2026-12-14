@@ -28,9 +28,52 @@ class TempoSegment:
     beat_count: int
     p85_ms: float
     low_confidence: bool = False
+    same_pulse_as_prev: bool = False
+    pulse_ratio_label: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+_PULSE_RATIO_TABLE: list[tuple[float, str]] = [
+    (1.0 / 8.0, "同脉冲 ÷8"),
+    (1.0 / 4.0, "同脉冲 ÷4"),
+    (1.0 / 3.0, "同脉冲 ÷3"),
+    (1.0 / 2.0, "同脉冲 ÷2"),
+    (2.0 / 3.0, "同脉冲 ×2/3"),
+    (3.0 / 4.0, "同脉冲 ×3/4"),
+    (4.0 / 3.0, "同脉冲 ×4/3"),
+    (3.0 / 2.0, "同脉冲 ×3/2"),
+    (2.0, "同脉冲 ×2"),
+    (3.0, "同脉冲 ×3"),
+    (4.0, "同脉冲 ×4"),
+    (8.0, "同脉冲 ×8"),
+]
+
+
+def tag_same_pulse_layers(segments: list[TempoSegment], tol: float = 0.025) -> int:
+    """Detect simple integer/rational pulse-layer switches between adjacent reliable segments."""
+    tagged = 0
+    for seg in segments:
+        seg.same_pulse_as_prev = False
+        seg.pulse_ratio_label = ""
+    for i in range(1, len(segments)):
+        prev = segments[i - 1]
+        curr = segments[i]
+        if prev.segment_type == "break" or curr.segment_type == "break":
+            continue
+        if prev.low_confidence or curr.low_confidence or prev.p85_ms > 120.0 or curr.p85_ms > 120.0:
+            continue
+        if prev.mean_bpm <= 0.0 or curr.mean_bpm <= 0.0:
+            continue
+        ratio = curr.mean_bpm / prev.mean_bpm
+        for target, label in _PULSE_RATIO_TABLE:
+            if abs(ratio - target) / target <= tol:
+                curr.same_pulse_as_prev = True
+                curr.pulse_ratio_label = label
+                tagged += 1
+                break
+    return tagged
 
 
 @dataclass
@@ -832,6 +875,8 @@ def analyze_variable_tempo_v2(
     is_var, mode, segments, timing_points, beat_bpms = _segment_and_classify_tempo(
         beat_times, ext_times, ext_bpms, ramp_fit, perc_flux=features.perc_flux, env_sr=features.env_sr
     )
+    if segments:
+        tag_same_pulse_layers(segments)
 
     if ramp_fit is not None:
         bpm_min = round(min(ramp_fit.start_bpm, ramp_fit.end_bpm), 1)

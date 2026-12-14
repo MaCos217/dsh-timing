@@ -20,13 +20,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, asdict
 import math
+import time
 from typing import Optional
 
 import numpy as np
-from scipy.signal import butter, find_peaks, sosfiltfilt
+from scipy.signal import butter, find_peaks, sosfilt, sosfiltfilt
 
 from .audio_io import AudioInfo, load_audio
-from .tempo_v2 import TempoSegment, TimingPoint, VariableTempoResult
+from .tempo_v2 import TempoSegment, TimingPoint, VariableTempoResult, tag_same_pulse_layers
 
 
 HIGH_BPM_HOP = 32
@@ -131,6 +132,90 @@ def compute_subms_envelope(
     y = np.asarray(audio, dtype=np.float64)
     mod_env, tr_env, env_sr, _ = _band_subms_envelope(y, sr, 60.0, 4000.0, hop=hop)
     return mod_env, tr_env, env_sr
+
+
+def probe_midband_modulation(
+    y: np.ndarray,
+    sr: int = HIGH_BPM_DEFAULT_SR,
+    n_fft: int = DEFAULT_WIN_NFFT,
+) -> dict:
+    """Lightweight pre-probe (~50–150 ms) on already-decoded mono audio to detect ultra-high-BPM modulation.
+
+    Bandpass filters 180–4000 Hz -> hop=64 short-frame RMS + positive-diff envelope ->
+    1–70 Hz (60–4200 BPM) modulation spectrum (n_fft=16384) across active 4s windows.
+
+    Returns:
+        {"mid_top_bpm": float, "mid_top_snr": float, "elapsed_ms": float}
+    """
+    t_start = time.perf_counter()
+    sig = np.asarray(y, dtype=np.float32)
+    if sig.size < sr * 2:
+        return {"mid_top_bpm": 0.0, "mid_top_snr": 0.0, "elapsed_ms": 0.0}
+
+    nyq = sr * 0.5
+    lo = max(20.0, 180.0) / nyq
+    hi = min(0.95, 4000.0 / nyq)
+    sos = butter(4, [lo, hi], btype="band", output="sos")
+    y_filt = sosfilt(sos, sig)
+
+    hop = 64
+    n_frames = len(y_filt) // hop
+    env_sr = sr / float(hop)
+    if n_frames < 128:
+        return {"mid_top_bpm": 0.0, "mid_top_snr": 0.0, "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 1)}
+
+    frames = np.abs(y_filt[: n_frames * hop]).reshape(n_frames, hop)
+    rms_env = np.sqrt(np.mean(frames * frames, axis=1)).astype(np.float64)
+    diff_env = np.maximum(0.0, np.diff(rms_env, prepend=rms_env[0]))
+    rms_scale = float(np.percentile(rms_env, 99)) + 1e-12
+    diff_scale = float(np.percentile(diff_env, 99)) + 1e-12
+    env = 0.35 * (rms_env / rms_scale) + 0.65 * (diff_env / diff_scale)
+
+    global_rms = float(np.sqrt(np.mean(env * env))) + 1e-12
+    win_n = min(len(env), max(256, int(round(4.0 * env_sr))))
+    hop_n = max(128, int(round(2.0 * env_sr)))
+    hann = np.hanning(win_n)
+
+    fft_len = max(n_fft, 1 << int(math.ceil(math.log2(max(2, win_n * 2)))))
+    df = env_sr / float(fft_len)
+    i_lo = max(1, int(math.floor(1.0 / df)))
+    i_hi = min(fft_len // 2 - 1, int(math.ceil(70.0 / df)))
+    low_hi_idx = min(i_hi, int(math.ceil(6.0 / df)))  # 60–360 BPM normal beat band
+
+    high_hits: list[tuple[float, float]] = []  # (bpm, snr) for strong >= 700 BPM dominant peaks
+    normal_hits: list[tuple[float, float]] = []
+
+    pos = 0
+    while pos + win_n <= len(env):
+        seg = env[pos : pos + win_n]
+        seg_rms = float(np.sqrt(np.mean(seg * seg)))
+        if seg_rms >= global_rms * 0.35:
+            x = (seg - float(np.mean(seg))) * hann
+            mag = np.abs(np.fft.rfft(x, n=fft_len))
+            band = mag[i_lo : i_hi + 1]
+            noise_floor = float(np.median(band)) + 1e-12
+            pk_rel = int(np.argmax(band))
+            pk_idx = i_lo + pk_rel
+            pk_val = float(mag[pk_idx])
+            snr = pk_val / noise_floor
+            pk_freq = _parabolic_peak_freq(mag, pk_idx, df)
+            pk_bpm = pk_freq * 60.0
+
+            low_peak = float(np.max(mag[i_lo : low_hi_idx + 1])) + 1e-12
+            if pk_bpm >= 700.0 and snr >= 8.0 and pk_val >= low_peak * 1.15:
+                high_hits.append((pk_bpm, snr))
+            elif snr >= 4.0:
+                normal_hits.append((pk_bpm, snr))
+        pos += hop_n
+
+    elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
+    if high_hits:
+        best_bpm, best_snr = max(high_hits, key=lambda item: item[1])
+        return {"mid_top_bpm": round(best_bpm, 2), "mid_top_snr": round(best_snr, 2), "elapsed_ms": elapsed_ms}
+    if normal_hits:
+        best_bpm, best_snr = max(normal_hits, key=lambda item: item[1])
+        return {"mid_top_bpm": round(best_bpm, 2), "mid_top_snr": round(best_snr, 2), "elapsed_ms": elapsed_ms}
+    return {"mid_top_bpm": 0.0, "mid_top_snr": 0.0, "elapsed_ms": elapsed_ms}
 
 
 def compute_dual_band_envelopes(
@@ -1032,8 +1117,9 @@ def fuse_high_bpm_into_v2(
             fused_segments = _carve_and_insert_overrides(fused_segments, residual_recovered)
             override_segs = _enforce_non_overlapping_high_segments(override_segs + residual_recovered)
 
-    # Explicit tagging for short isolated breaks & low-confidence (p85 > 120ms) segments
+    # Explicit tagging for short isolated breaks, low-confidence (p85 > 120ms), and same-pulse layers
     break_count, low_conf_count = _tag_breaks_and_low_confidence(fused_segments)
+    same_pulse_count = tag_same_pulse_layers(fused_segments)
 
     if not override_segs:
         if base_v2 is not None:
@@ -1200,6 +1286,8 @@ def fuse_high_bpm_into_v2(
         )
     if break_count:
         notes.append(f"停顿过渡标注：检出 {break_count} 处夹在相近高速段间的极短低速断点（已标为 `停顿过渡`，制谱时勿误当变速红线）。")
+    if same_pulse_count:
+        notes.append(f"同脉冲拍层标注：识别出 {same_pulse_count} 处相邻整倍拍层切换（如 `同脉冲 ×4` / `同脉冲 ÷8`），可在 HTML 导出区按需勾选「合并同脉冲拍层」。")
     if low_conf_count:
         notes.append(f"低置信度标注：共 {low_conf_count} 段 `p85 > 120ms`（已标为 `不可靠(需人工)`，可能为 Glitch/无拍过渡段）。")
     if base_v2:

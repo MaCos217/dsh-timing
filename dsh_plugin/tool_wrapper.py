@@ -11,11 +11,24 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from song_analyzer.cli import run_analysis, run_high_bpm_analysis, format_markdown_summary
+from song_analyzer.cli import run_analysis_ex, run_high_bpm_analysis, format_markdown_summary
 
 
-def _build_metrics(v1, v2, v3, v4, quality, high_res=None) -> dict:
+def _build_metrics(
+    v1,
+    v2,
+    v3,
+    v4,
+    quality,
+    high_res=None,
+    auto_routed_to_high_bpm: bool = False,
+    probe_mid_top_bpm: float | None = None,
+) -> dict:
+    primary_source = "v2" if (v2 and v2.is_variable) else "v1"
     metrics = {
+        "primary_source": primary_source,
+        "auto_routed_to_high_bpm": bool(auto_routed_to_high_bpm),
+        "probe_mid_top_bpm": probe_mid_top_bpm,
         "is_variable_tempo": bool(v2 and v2.is_variable),
         "tempo_mode": v2.tempo_mode if v2 else v1.verdict,
         "recommended_bpm": v1.recommended_bpm,
@@ -84,10 +97,11 @@ def dsh_analyze_song(
     enable_v2: bool = True,
     enable_v3: bool = True,
     enable_v4: bool = True,
+    auto_high_bpm: bool = True,
 ) -> dict:
     """
     DSH tool handler: runs V1 steady BPM + V2 variable tempo + V3 style/key/structure + V4 rhythm-game suite,
-    generates a self-contained offline HTML workbench, and returns structured metrics + Markdown summary.
+    with built-in midband modulation auto-routing to the high-BPM hybrid pipeline when ultra-high BPM is detected.
     """
     out_dir = output_dir or os.path.dirname(os.path.abspath(audio_path))
     os.makedirs(out_dir, exist_ok=True)
@@ -95,21 +109,44 @@ def dsh_analyze_song(
     html_path = os.path.join(out_dir, f"{stem}-analysis.html")
     json_path = os.path.join(out_dir, f"{stem}-analysis.json")
 
-    v1, v2, v3, v4, quality, _, _ = run_analysis(
+    res = run_analysis_ex(
         audio_path,
         html_out=html_path,
         json_out=json_path,
         enable_v2=enable_v2,
         enable_v3=enable_v3,
         enable_v4=enable_v4,
+        auto_high_bpm=auto_high_bpm,
     )
+    v1, v2, v3, v4, quality = res["v1"], res["v2"], res["v3"], res["v4"], res["quality"]
+    high_res = res["high_bpm"]
     summary_md = format_markdown_summary(
-        v1, v2=v2, v3=v3, v4=v4, quality=quality, html_path=html_path, high_bpm_mode=False
+        v1,
+        v2=v2,
+        v3=v3,
+        v4=v4,
+        quality=quality,
+        html_path=html_path,
+        high_bpm_mode=False,
+        auto_routed_to_high_bpm=res["auto_routed_to_high_bpm"],
+        probe_mid_top_bpm=res["probe_mid_top_bpm"],
     )
-    metrics = _build_metrics(v1, v2, v3, v4, quality)
+    metrics = _build_metrics(
+        v1,
+        v2,
+        v3,
+        v4,
+        quality,
+        high_res=high_res,
+        auto_routed_to_high_bpm=res["auto_routed_to_high_bpm"],
+        probe_mid_top_bpm=res["probe_mid_top_bpm"],
+    )
 
     return {
         "ok": True,
+        "primary_source": res["primary_source"],
+        "auto_routed_to_high_bpm": res["auto_routed_to_high_bpm"],
+        "probe_mid_top_bpm": res["probe_mid_top_bpm"],
         "summary_markdown": summary_md,
         "html_report_path": html_path,
         "json_report_path": json_path,
@@ -145,9 +182,13 @@ def dsh_analyze_high_bpm(
         v1, v2=v2, v3=v3, v4=v4, quality=quality, html_path=html_path, high_bpm_mode=True
     )
     metrics = _build_metrics(v1, v2, v3, v4, quality, high_res=high_res)
+    primary_source = "v2" if (v2 and v2.is_variable) else "v1"
 
     return {
         "ok": True,
+        "primary_source": primary_source,
+        "auto_routed_to_high_bpm": False,
+        "probe_mid_top_bpm": None,
         "summary_markdown": summary_md,
         "html_report_path": html_path,
         "json_report_path": json_path,
@@ -159,7 +200,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="DSH Tool Wrapper for Song Analyzer")
     parser.add_argument("audio_path", help="Audio file path")
     parser.add_argument("output_dir", nargs="?", default=None, help="Optional output directory")
-    parser.add_argument("--high-bpm", action="store_true", help="Use 200–3000 BPM high-BPM engine")
+    parser.add_argument("--high-bpm", action="store_true", help="Force 200–3000 BPM high-BPM engine")
+    parser.add_argument("--no-auto-high-bpm", action="store_true", help="Disable auto high-BPM routing probe")
     parser.add_argument("--min-bpm", type=float, default=200.0, help="Min BPM for high-BPM search (default 200)")
     parser.add_argument("--max-bpm", type=float, default=3000.0, help="Max BPM for high-BPM search (default 3000)")
     args = parser.parse_args()
@@ -172,5 +214,9 @@ if __name__ == "__main__":
             max_bpm=args.max_bpm,
         )
     else:
-        payload = dsh_analyze_song(args.audio_path, args.output_dir)
+        payload = dsh_analyze_song(
+            args.audio_path,
+            args.output_dir,
+            auto_high_bpm=not args.no_auto_high_bpm,
+        )
     print(json.dumps(payload, ensure_ascii=False, indent=2))
