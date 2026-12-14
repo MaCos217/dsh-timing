@@ -43,9 +43,13 @@ def format_markdown_summary(
     primary_source = "v2" if (v2 and v2.is_variable) else "v1"
 
     if auto_routed_to_high_bpm:
-        p_str = f"{probe_mid_top_bpm:g} BPM" if probe_mid_top_bpm else "超高速调制"
+        if probe_mid_top_bpm and probe_mid_top_bpm >= 700.0:
+            trigger_desc = f"中频调制谱探针检出 **{probe_mid_top_bpm:g} BPM**"
+        else:
+            ext_peak = f"（最高 ~{v4.max_extratone_bpm:.0f} BPM）" if (v4 and v4.max_extratone_bpm > 0) else ""
+            trigger_desc = f"V4 检出强 Extratone 脉冲{ext_peak}"
         lines.append(
-            f"> 自动路由：中频调制谱探针检出 **{p_str}**，已自动升级为高速混合管线（`primary_source: \"{primary_source}\"`）。"
+            f"> 自动路由：{trigger_desc}，已自动升级为高速混合管线（`primary_source: \"{primary_source}\"`）。"
         )
         lines.append("")
     elif high_bpm_mode:
@@ -336,6 +340,7 @@ def run_analysis_ex(
     auto_routed = False
     probe_mid_top_bpm: Optional[float] = None
     high_res: Optional[HighBpmResult] = None
+    v4: Optional[RhythmGameResult] = None
 
     if auto_high_bpm and enable_v2:
         probe = probe_midband_modulation(audio, sr)
@@ -360,10 +365,13 @@ def run_analysis_ex(
                 dual_envelopes=dual_envs,
             )
             auto_routed = True
-        elif probe_mid_top_bpm >= 700.0:
-            # Buffer zone (700–900 BPM): run regular V4 check first, upgrade if low V1 confidence or Extratone alert
-            v4_probe = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio, sr=sr) if enable_v4 else None
-            if v1.confidence == "低" or (v4_probe and v4_probe.extratone_sections):
+        else:
+            # Run V4 once; unconditionally upgrade if V4 detects strong Extratone pulses (>=950 BPM),
+            # or if probe is in the 700–900 BPM buffer zone with low V1 confidence.
+            v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio, sr=sr) if enable_v4 else None
+            has_extratone = bool(v4 and v4.extratone_sections)
+            in_buffer_low_conf = (probe_mid_top_bpm >= 700.0) and (v1.confidence == "低")
+            if has_extratone or in_buffer_low_conf:
                 dual_envs = compute_dual_band_envelopes(audio, sr=sr)
                 high_res = analyze_high_bpm(
                     audio=audio,
@@ -381,13 +389,15 @@ def run_analysis_ex(
                     dual_envelopes=dual_envs,
                 )
                 auto_routed = True
+                v4 = None  # Recompute V4 below with the fused high-BPM V2 redlines
 
     v3 = (
         analyze_style_v3(audio, sr, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
         if enable_v3
         else None
     )
-    v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio, sr=sr) if enable_v4 else None
+    if v4 is None and enable_v4:
+        v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio, sr=sr)
     quality = analyze_audio_quality(audio, sr, info)
 
     if html_out:

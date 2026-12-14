@@ -876,6 +876,9 @@ def analyze_variable_tempo_v2(
         beat_times, ext_times, ext_bpms, ramp_fit, perc_flux=features.perc_flux, env_sr=features.env_sr
     )
     if segments:
+        for seg in segments:
+            if seg.segment_type != "break" and seg.p85_ms > 120.0:
+                seg.low_confidence = True
         tag_same_pulse_layers(segments)
 
     if ramp_fit is not None:
