@@ -134,6 +134,68 @@ def compute_subms_envelope(
     return mod_env, tr_env, env_sr
 
 
+def _compute_three_band_energy_curve(
+    y: np.ndarray,
+    sr: int,
+    n_fft: int = 2048,
+    hop: int = 4096,
+) -> dict:
+    """Compute lightweight 3-band spectral power prefix sums: sub (60-180Hz), mid (180-4000Hz), hi (4000-12000Hz)."""
+    sig = np.asarray(y, dtype=np.float32)
+    if sig.size < n_fft:
+        z = np.zeros(1, dtype=np.float64)
+        return {"sub_cs": z, "mid_cs": z, "hi_cs": z, "n_frames": 0, "frame_sr": sr / float(hop)}
+
+    n_frames = 1 + (sig.size - n_fft) // hop
+    stride = sig.strides[0]
+    frames = np.lib.stride_tricks.as_strided(sig, shape=(n_frames, n_fft), strides=(hop * stride, stride))
+    win = np.hanning(n_fft).astype(np.float32)
+    spec = np.abs(np.fft.rfft(frames * win, axis=1)) ** 2
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+
+    m_sub = (freqs >= 60.0) & (freqs < 180.0)
+    m_mid = (freqs >= 180.0) & (freqs < 4000.0)
+    hi_top = min(12000.0, sr * 0.48)
+    m_hi = (freqs >= 4000.0) & (freqs <= hi_top)
+
+    e_sub = np.sum(spec[:, m_sub], axis=1, dtype=np.float64) if np.any(m_sub) else np.zeros(n_frames, dtype=np.float64)
+    e_mid = np.sum(spec[:, m_mid], axis=1, dtype=np.float64) if np.any(m_mid) else np.zeros(n_frames, dtype=np.float64)
+    e_hi = np.sum(spec[:, m_hi], axis=1, dtype=np.float64) if np.any(m_hi) else np.zeros(n_frames, dtype=np.float64)
+
+    return {
+        "sub_cs": np.concatenate(([0.0], np.cumsum(e_sub))),
+        "mid_cs": np.concatenate(([0.0], np.cumsum(e_mid))),
+        "hi_cs": np.concatenate(([0.0], np.cumsum(e_hi))),
+        "n_frames": n_frames,
+        "frame_sr": sr / float(hop),
+    }
+
+
+def _window_has_broadband_percussion(
+    band3: Optional[dict],
+    t0: float,
+    t1: float,
+    sub_mid_min: float = 0.15,
+    hi_mid_min: float = 0.03,
+) -> bool:
+    """Reject pure mid-band drumless melody/pad windows (sub/mid < 0.15 AND hi/mid < 0.03)."""
+    if not band3:
+        return True
+    n_frames = int(band3.get("n_frames", 0))
+    frame_sr = float(band3.get("frame_sr", 0.0))
+    if n_frames <= 0 or frame_sr <= 0.0:
+        return True
+
+    i0 = max(0, min(n_frames - 1, int(math.floor(t0 * frame_sr))))
+    i1 = max(i0 + 1, min(n_frames, int(math.ceil(t1 * frame_sr))))
+    mid_e = float(band3["mid_cs"][i1] - band3["mid_cs"][i0])
+    if mid_e <= 1e-12:
+        return False
+    sub_e = float(band3["sub_cs"][i1] - band3["sub_cs"][i0])
+    hi_e = float(band3["hi_cs"][i1] - band3["hi_cs"][i0])
+    return (sub_e / mid_e >= sub_mid_min) or (hi_e / mid_e >= hi_mid_min)
+
+
 def probe_midband_modulation(
     y: np.ndarray,
     sr: int = HIGH_BPM_DEFAULT_SR,
@@ -143,6 +205,7 @@ def probe_midband_modulation(
 
     Bandpass filters 180–4000 Hz -> hop=64 short-frame RMS + positive-diff envelope ->
     1–70 Hz (60–4200 BPM) modulation spectrum (n_fft=16384) across active 4s windows.
+    Applies 3-band broadband percussion gating and requires >=2 clustered windows (±6%) to prevent single-window hijack.
 
     Returns:
         {"mid_top_bpm": float, "mid_top_snr": float, "elapsed_ms": float}
@@ -157,6 +220,7 @@ def probe_midband_modulation(
     hi = min(0.95, 4000.0 / nyq)
     sos = butter(4, [lo, hi], btype="band", output="sos")
     y_filt = sosfilt(sos, sig)
+    band3 = _compute_three_band_energy_curve(sig, sr)
 
     hop = 64
     n_frames = len(y_filt) // hop
@@ -190,6 +254,8 @@ def probe_midband_modulation(
         seg = env[pos : pos + win_n]
         seg_rms = float(np.sqrt(np.mean(seg * seg)))
         if seg_rms >= global_rms * 0.35:
+            t0 = pos / env_sr
+            t1 = (pos + win_n) / env_sr
             x = (seg - float(np.mean(seg))) * hann
             mag = np.abs(np.fft.rfft(x, n=fft_len))
             band = mag[i_lo : i_hi + 1]
@@ -203,14 +269,22 @@ def probe_midband_modulation(
 
             low_peak = float(np.max(mag[i_lo : low_hi_idx + 1])) + 1e-12
             if pk_bpm >= 700.0 and snr >= 8.0 and pk_val >= low_peak * 1.15:
-                high_hits.append((pk_bpm, snr))
+                if _window_has_broadband_percussion(band3, t0, t1):
+                    high_hits.append((pk_bpm, snr))
             elif snr >= 4.0:
                 normal_hits.append((pk_bpm, snr))
         pos += hop_n
 
     elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
-    if high_hits:
-        best_bpm, best_snr = max(high_hits, key=lambda item: item[1])
+    # Require >= 2 frequency-clustered windows (±6% tolerance) to prevent single-window hijacking
+    clustered_high_hits: list[tuple[float, float]] = []
+    if len(high_hits) >= 2:
+        for bpm_i, snr_i in high_hits:
+            if sum(1 for b, _ in high_hits if abs(b - bpm_i) / max(1.0, bpm_i) <= 0.06) >= 2:
+                clustered_high_hits.append((bpm_i, snr_i))
+
+    if clustered_high_hits:
+        best_bpm, best_snr = max(clustered_high_hits, key=lambda item: item[1])
         return {"mid_top_bpm": round(best_bpm, 2), "mid_top_snr": round(best_snr, 2), "elapsed_ms": elapsed_ms}
     if normal_hits:
         best_bpm, best_snr = max(normal_hits, key=lambda item: item[1])
@@ -244,6 +318,8 @@ def compute_dual_band_envelopes(
             hi_rms_env = cand_rms_env
             hi_diff_env = cand_diff_env
 
+    band3 = _compute_three_band_energy_curve(y, sr)
+
     return {
         "mid_mod": mid_mod,
         "mid_tr": mid_tr,
@@ -253,6 +329,7 @@ def compute_dual_band_envelopes(
         "hi_tr": hi_tr,
         "hi_rms": hi_rms_env,
         "hi_diff": hi_diff_env,
+        "band3": band3,
         "env_sr": env_sr,
         "high_band_active": hi_mod is not None,
     }
@@ -309,7 +386,26 @@ def _estimate_window_bpm(
         return 0.0, 0.0, False
 
     band_mag = mag[i_lo : i_hi + 1]
-    noise_floor = float(np.median(band_mag)) + 1e-12
+    band_len = len(band_mag)
+    global_noise_floor = float(np.median(band_mag)) + 1e-12
+
+    # Split [min_bpm, max_bpm] into BAND_COUNT=4 equal sub-bands for local median noise floors
+    # to avoid penalizing 2000+ BPM ultra-high peaks due to natural high-frequency spectral roll-off.
+    BAND_COUNT = 4
+    edges = np.linspace(i_lo, i_hi + 1, BAND_COUNT + 1, dtype=np.int32)
+    sub_floors: list[float] = []
+    for b_idx in range(BAND_COUNT):
+        s_i = int(edges[b_idx])
+        e_i = int(edges[b_idx + 1])
+        if e_i > s_i:
+            sub_floors.append(float(np.median(mag[s_i:e_i])) + 1e-12)
+        else:
+            sub_floors.append(global_noise_floor)
+
+    def _local_noise_floor(bin_idx: int) -> float:
+        rel = max(0, min(band_len - 1, bin_idx - i_lo))
+        b_idx = min(BAND_COUNT - 1, (rel * BAND_COUNT) // max(1, band_len))
+        return sub_floors[b_idx]
 
     bins = np.arange(i_lo, i_hi + 1, dtype=np.int32)
     b2 = np.minimum(len(mag) - 1, bins * 2)
@@ -327,7 +423,7 @@ def _estimate_window_bpm(
         sub_center = int(round(pk_idx / float(div)))
         if sub_center >= i_lo:
             sub_idx, sub_val = _local_peak_in_band(mag, sub_center, radius=max(2, int(round(0.08 / df))))
-            sub_snr = sub_val / noise_floor
+            sub_snr = sub_val / _local_noise_floor(sub_idx)
             if div == 2 and sub_val >= 0.48 * pk_val and sub_snr >= 4.5:
                 pk_idx = sub_idx
                 pk_val = sub_val
@@ -341,7 +437,7 @@ def _estimate_window_bpm(
                     pk_val = sub_val
                     break
 
-    snr = pk_val / noise_floor
+    snr = pk_val / _local_noise_floor(pk_idx)
     exact_freq = _parabolic_peak_freq(mag, pk_idx, df)
     exact_bpm = exact_freq * 60.0
 
@@ -374,8 +470,11 @@ def _is_percussive_window(
     diff_seg: Optional[np.ndarray] = None,
     global_diff_rms: float = 0.0,
     energy_ratio_min: float = 0.35,
+    has_broadband: bool = True,
 ) -> bool:
     """Filter out quiet or drumless piano/vocal/synth pad interludes whose pitch beating mimics 1500–3000 BPM."""
+    if not has_broadband:
+        return False
     if mod_seg is None or len(mod_seg) < 32:
         return False
     mod_rms = float(np.sqrt(np.mean(mod_seg * mod_seg)))
@@ -762,6 +861,9 @@ def analyze_high_bpm(
     mid_diff_env = dual_envelopes.get("mid_diff")
     hi_rms_env = dual_envelopes.get("hi_rms")
     hi_diff_env = dual_envelopes.get("hi_diff")
+    band3 = dual_envelopes.get("band3")
+    if band3 is None and audio is not None:
+        band3 = _compute_three_band_energy_curve(audio, sr)
     env_sr = dual_envelopes["env_sr"]
     high_band_active = bool(dual_envelopes["high_band_active"])
 
@@ -801,11 +903,24 @@ def analyze_high_bpm(
         t1 = min(duration, end / env_sr)
         t_mid = 0.5 * (t0 + t1)
 
+        has_broadband = _window_has_broadband_percussion(band3, t0, t1)
         m_pass = _is_percussive_window(
-            m_seg, mid_global_rms, m_r_seg, m_d_seg, mid_global_diff_rms, energy_ratio_min=0.35
+            m_seg,
+            mid_global_rms,
+            m_r_seg,
+            m_d_seg,
+            mid_global_diff_rms,
+            energy_ratio_min=0.35,
+            has_broadband=has_broadband,
         )
         h_pass = _is_percussive_window(
-            h_seg, hi_global_rms, h_r_seg, h_d_seg, hi_global_diff_rms, energy_ratio_min=0.35
+            h_seg,
+            hi_global_rms,
+            h_r_seg,
+            h_d_seg,
+            hi_global_diff_rms,
+            energy_ratio_min=0.35,
+            has_broadband=has_broadband,
         )
         if len(m_seg) < int(1.0 * env_sr) or (not m_pass and not h_pass):
             win_times.append(round(t_mid, 2))
@@ -852,11 +967,26 @@ def analyze_high_bpm(
             m_d_seg = mid_diff_env[s_pos:s_end] if mid_diff_env is not None else None
             h_r_seg = hi_rms_env[s_pos:s_end] if hi_rms_env is not None else None
             h_d_seg = hi_diff_env[s_pos:s_end] if hi_diff_env is not None else None
+            s_t0 = s_pos / env_sr
+            s_t1 = min(duration, s_end / env_sr)
+            s_has_broadband = _window_has_broadband_percussion(band3, s_t0, s_t1)
             m_pass = _is_percussive_window(
-                m_seg, mid_global_rms, m_r_seg, m_d_seg, mid_global_diff_rms, energy_ratio_min=0.35
+                m_seg,
+                mid_global_rms,
+                m_r_seg,
+                m_d_seg,
+                mid_global_diff_rms,
+                energy_ratio_min=0.35,
+                has_broadband=s_has_broadband,
             )
             h_pass = _is_percussive_window(
-                h_seg, hi_global_rms, h_r_seg, h_d_seg, hi_global_diff_rms, energy_ratio_min=0.35
+                h_seg,
+                hi_global_rms,
+                h_r_seg,
+                h_d_seg,
+                hi_global_diff_rms,
+                energy_ratio_min=0.35,
+                has_broadband=s_has_broadband,
             )
             if m_pass or h_pass:
                 s_bpm, s_snr, s_valid, s_band = _estimate_dual_band_window(

@@ -127,12 +127,11 @@ def _synth_drumless_pad(sr: int, dur: float, f0: float, beat_hz: float, depth: f
 
 
 class TestV143Regressions(unittest.TestCase):
-    def test_version_sync_1_4_3(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.4.3")
+    def test_version_sync(self) -> None:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.4.3")
+        self.assertEqual(song_analyzer.__version__, pkg["version"])
 
     def test_buildup_snare_roll_interception_rules(self) -> None:
         # 174 BPM steady track + 6s x8 roll (1394.7 BPM, within +-4% of 1392) -> intercepted

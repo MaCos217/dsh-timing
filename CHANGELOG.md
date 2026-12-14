@@ -2,6 +2,16 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.4.4] - 2026-12-15
+
+### Fixed
+- **探针宽带过滤与防单窗劫持（`song_analyzer/high_bpm.py: probe_midband_modulation`）**：
+  - 新增轻量级三频段谱能量前置门控，对同时满足 `sub(60–180Hz)/mid(180–4000Hz) < 0.15` 且 `hi(4000–12000Hz)/mid < 0.03` 的纯中频无鼓旋律窗不计入 `high_hits`；
+  - 要求 `high_hits` 至少命中 2 个及以上窗口且在 ±6% 容差内形成同频聚类，防止全曲仅 1 个孤立 4s 窗口劫持路由直接跳入 `>= 900 BPM` 高速管线。
+- **宽带脉冲门控 + 4 分频段局部噪声底（`song_analyzer/high_bpm.py`）**：
+  - 在 `analyze_high_bpm()`（Pass 1 / Pass 2 及 `_is_percussive_window()`）中引入三频段能量比校验，彻底滤除纯中频人声/钢琴/合成器间奏拍频假脉冲（1500–3070 BPM），同时保留所有含底鼓或高频起音的真实高速鼓点；
+  - 在 `_estimate_window_bpm()` 中将 `[min_bpm, max_bpm]` 均分为 `BAND_COUNT = 4` 个子频段各自取中位数作为局部噪声底，消除高频自然滚降对 2000+ BPM 超高频段 SNR 门控的偏严问题。
+
 ## [1.4.3] - 2026-12-14
 
 ### Fixed
