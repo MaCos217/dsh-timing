@@ -89,8 +89,8 @@ def _band_subms_envelope(
     lo_hz: float,
     hi_hz: float,
     hop: int = HIGH_BPM_HOP,
-) -> tuple[np.ndarray, np.ndarray, float, float]:
-    """Compute (mod_env, transient_env, env_sr, raw_band_rms) for a single frequency band."""
+) -> tuple[np.ndarray, np.ndarray, float, float, np.ndarray, np.ndarray]:
+    """Compute (mod_env, transient_env, env_sr, raw_band_rms, rms_norm, diff_norm) for a single frequency band."""
     nyq = sr * 0.5
     lo = max(20.0, lo_hz) / nyq
     hi = min(0.95, hi_hz / nyq)
@@ -107,7 +107,7 @@ def _band_subms_envelope(
     env_sr = sr / float(hop)
     if n_frames < 8:
         empty = np.zeros(max(1, n_frames), dtype=np.float64)
-        return empty, empty, env_sr, raw_band_rms
+        return empty, empty, env_sr, raw_band_rms, empty, empty
 
     frames = rect[: n_frames * hop].reshape(n_frames, hop)
     rms_env = np.sqrt(np.mean(frames * frames, axis=1))
@@ -120,7 +120,7 @@ def _band_subms_envelope(
 
     mod_env = 0.35 * rms_norm + 0.65 * diff_norm
     transient_env = 0.15 * rms_norm + 0.85 * diff_norm
-    return mod_env, transient_env, env_sr, raw_band_rms
+    return mod_env, transient_env, env_sr, raw_band_rms, rms_norm, diff_norm
 
 
 def compute_subms_envelope(
@@ -130,7 +130,7 @@ def compute_subms_envelope(
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Extract primary 60–4000 Hz sub-millisecond modulation & transient envelopes."""
     y = np.asarray(audio, dtype=np.float64)
-    mod_env, tr_env, env_sr, _ = _band_subms_envelope(y, sr, 60.0, 4000.0, hop=hop)
+    mod_env, tr_env, env_sr, _, _, _ = _band_subms_envelope(y, sr, 60.0, 4000.0, hop=hop)
     return mod_env, tr_env, env_sr
 
 
@@ -225,22 +225,34 @@ def compute_dual_band_envelopes(
 ) -> dict:
     """Compute dual-band sub-ms envelopes: mid (60–4000 Hz) + high (4000–12000 Hz, if valid)."""
     y = np.asarray(audio, dtype=np.float64)
-    mid_mod, mid_tr, env_sr, mid_rms = _band_subms_envelope(y, sr, 60.0, 4000.0, hop=hop)
+    mid_mod, mid_tr, env_sr, mid_rms, mid_rms_env, mid_diff_env = _band_subms_envelope(
+        y, sr, 60.0, 4000.0, hop=hop
+    )
 
     hi_mod: Optional[np.ndarray] = None
     hi_tr: Optional[np.ndarray] = None
+    hi_rms_env: Optional[np.ndarray] = None
+    hi_diff_env: Optional[np.ndarray] = None
     # High band requires Nyquist > 12.6 kHz (sr >= 26000) and meaningful high-frequency energy
     if sr >= 26000:
-        cand_mod, cand_tr, _, hi_rms = _band_subms_envelope(y, sr, 4000.0, 12000.0, hop=hop)
+        cand_mod, cand_tr, _, hi_rms, cand_rms_env, cand_diff_env = _band_subms_envelope(
+            y, sr, 4000.0, 12000.0, hop=hop
+        )
         if mid_rms > 1e-9 and (hi_rms / mid_rms) >= 0.015:
             hi_mod = cand_mod
             hi_tr = cand_tr
+            hi_rms_env = cand_rms_env
+            hi_diff_env = cand_diff_env
 
     return {
         "mid_mod": mid_mod,
         "mid_tr": mid_tr,
+        "mid_rms": mid_rms_env,
+        "mid_diff": mid_diff_env,
         "hi_mod": hi_mod,
         "hi_tr": hi_tr,
+        "hi_rms": hi_rms_env,
+        "hi_diff": hi_diff_env,
         "env_sr": env_sr,
         "high_band_active": hi_mod is not None,
     }
@@ -355,8 +367,43 @@ def _estimate_window_bpm(
     return round(exact_bpm, 2), round(snr, 2), True
 
 
+def _is_percussive_window(
+    mod_seg: Optional[np.ndarray],
+    global_mod_rms: float,
+    rms_seg: Optional[np.ndarray] = None,
+    diff_seg: Optional[np.ndarray] = None,
+    global_diff_rms: float = 0.0,
+    energy_ratio_min: float = 0.35,
+) -> bool:
+    """Filter out quiet or drumless piano/vocal/synth pad interludes whose pitch beating mimics 1500–3000 BPM."""
+    if mod_seg is None or len(mod_seg) < 32:
+        return False
+    mod_rms = float(np.sqrt(np.mean(mod_seg * mod_seg)))
+    if mod_rms < global_mod_rms * energy_ratio_min:
+        return False
+
+    if diff_seg is not None and len(diff_seg) == len(mod_seg):
+        diff_rms = float(np.sqrt(np.mean(diff_seg * diff_seg)))
+        if global_diff_rms > 1e-12 and diff_rms < global_diff_rms * 0.30:
+            return False
+        diff_crest = float(np.percentile(diff_seg, 99)) / (diff_rms + 1e-12)
+        if diff_crest < 2.80:
+            return False
+        if rms_seg is not None and len(rms_seg) == len(mod_seg):
+            rms_mean = float(np.mean(rms_seg)) + 1e-12
+            rms_mod_depth = float(np.std(rms_seg)) / rms_mean
+            if rms_mod_depth < 0.35:
+                return False
+    else:
+        mod_crest = float(np.percentile(mod_seg, 99)) / (mod_rms + 1e-12)
+        if mod_crest < 2.40:
+            return False
+
+    return True
+
+
 def _estimate_dual_band_window(
-    mid_seg: np.ndarray,
+    mid_seg: Optional[np.ndarray],
     hi_seg: Optional[np.ndarray],
     env_sr: float,
     min_bpm: float,
@@ -364,8 +411,16 @@ def _estimate_dual_band_window(
     n_fft: int = DEFAULT_WIN_NFFT,
 ) -> tuple[float, float, bool, str]:
     """Compare mid (60-4000Hz) and high (4000-12000Hz) modulation spectra; pick higher-SNR valid result."""
+    has_mid = mid_seg is not None and len(mid_seg) >= 32
+    has_hi = hi_seg is not None and len(hi_seg) >= 32
+    if not has_mid and not has_hi:
+        return 0.0, 0.0, False, "mid"
+    if not has_mid:
+        h_bpm, h_snr, h_ok = _estimate_window_bpm(hi_seg, env_sr, min_bpm, max_bpm, n_fft=n_fft)
+        return h_bpm, h_snr, h_ok, "high"
+
     m_bpm, m_snr, m_ok = _estimate_window_bpm(mid_seg, env_sr, min_bpm, max_bpm, n_fft=n_fft)
-    if hi_seg is None or len(hi_seg) < 32:
+    if not has_hi:
         return m_bpm, m_snr, m_ok, "mid"
 
     h_bpm, h_snr, h_ok = _estimate_window_bpm(hi_seg, env_sr, min_bpm, max_bpm, n_fft=n_fft)
@@ -703,6 +758,10 @@ def analyze_high_bpm(
 
     mid_mod = dual_envelopes["mid_mod"]
     hi_mod = dual_envelopes["hi_mod"]
+    mid_rms_env = dual_envelopes.get("mid_rms")
+    mid_diff_env = dual_envelopes.get("mid_diff")
+    hi_rms_env = dual_envelopes.get("hi_rms")
+    hi_diff_env = dual_envelopes.get("hi_diff")
     env_sr = dual_envelopes["env_sr"]
     high_band_active = bool(dual_envelopes["high_band_active"])
 
@@ -713,6 +772,12 @@ def analyze_high_bpm(
 
     mid_global_rms = float(np.sqrt(np.mean(mid_mod * mid_mod))) + 1e-12
     hi_global_rms = float(np.sqrt(np.mean(hi_mod * hi_mod))) + 1e-12 if hi_mod is not None else 1e-12
+    mid_global_diff_rms = (
+        float(np.sqrt(np.mean(mid_diff_env * mid_diff_env))) + 1e-12 if mid_diff_env is not None else 0.0
+    )
+    hi_global_diff_rms = (
+        float(np.sqrt(np.mean(hi_diff_env * hi_diff_env))) + 1e-12 if hi_diff_env is not None else 0.0
+    )
 
     # Pass 1: Primary 2.0s sliding window (n_fft=16384), dual-band higher-SNR selection
     win_n = max(64, int(round(win_sec * env_sr)))
@@ -728,13 +793,21 @@ def analyze_high_bpm(
         end = min(n_env, pos + win_n)
         m_seg = mid_mod[pos:end]
         h_seg = hi_mod[pos:end] if hi_mod is not None else None
+        m_r_seg = mid_rms_env[pos:end] if mid_rms_env is not None else None
+        m_d_seg = mid_diff_env[pos:end] if mid_diff_env is not None else None
+        h_r_seg = hi_rms_env[pos:end] if hi_rms_env is not None else None
+        h_d_seg = hi_diff_env[pos:end] if hi_diff_env is not None else None
         t0 = pos / env_sr
         t1 = min(duration, end / env_sr)
         t_mid = 0.5 * (t0 + t1)
 
-        m_rms = float(np.sqrt(np.mean(m_seg * m_seg)))
-        h_rms = float(np.sqrt(np.mean(h_seg * h_seg))) if h_seg is not None else 0.0
-        if len(m_seg) < int(1.0 * env_sr) or (m_rms < mid_global_rms * 0.20 and h_rms < hi_global_rms * 0.20):
+        m_pass = _is_percussive_window(
+            m_seg, mid_global_rms, m_r_seg, m_d_seg, mid_global_diff_rms, energy_ratio_min=0.35
+        )
+        h_pass = _is_percussive_window(
+            h_seg, hi_global_rms, h_r_seg, h_d_seg, hi_global_diff_rms, energy_ratio_min=0.35
+        )
+        if len(m_seg) < int(1.0 * env_sr) or (not m_pass and not h_pass):
             win_times.append(round(t_mid, 2))
             win_bpms.append(0.0)
             win_snrs.append(0.0)
@@ -742,7 +815,12 @@ def analyze_high_bpm(
             continue
 
         bpm, snr, is_valid, band = _estimate_dual_band_window(
-            m_seg, h_seg if h_rms >= hi_global_rms * 0.20 else None, env_sr, min_bpm, max_bpm, n_fft=n_fft
+            m_seg if m_pass else None,
+            h_seg if h_pass else None,
+            env_sr,
+            min_bpm,
+            max_bpm,
+            n_fft=n_fft,
         )
         win_times.append(round(t_mid, 2))
         win_bpms.append(bpm if is_valid else 0.0)
@@ -767,14 +845,23 @@ def analyze_high_bpm(
         short_hits: list[tuple[float, float, float, float, str]] = []
         s_pos = 0
         while s_pos + s_win_n <= n_env:
-            m_seg = mid_mod[s_pos : s_pos + s_win_n]
-            h_seg = hi_mod[s_pos : s_pos + s_win_n] if hi_mod is not None else None
-            m_rms = float(np.sqrt(np.mean(m_seg * m_seg)))
-            h_rms = float(np.sqrt(np.mean(h_seg * h_seg))) if h_seg is not None else 0.0
-            if m_rms >= mid_global_rms * 0.25 or h_rms >= hi_global_rms * 0.25:
+            s_end = s_pos + s_win_n
+            m_seg = mid_mod[s_pos:s_end]
+            h_seg = hi_mod[s_pos:s_end] if hi_mod is not None else None
+            m_r_seg = mid_rms_env[s_pos:s_end] if mid_rms_env is not None else None
+            m_d_seg = mid_diff_env[s_pos:s_end] if mid_diff_env is not None else None
+            h_r_seg = hi_rms_env[s_pos:s_end] if hi_rms_env is not None else None
+            h_d_seg = hi_diff_env[s_pos:s_end] if hi_diff_env is not None else None
+            m_pass = _is_percussive_window(
+                m_seg, mid_global_rms, m_r_seg, m_d_seg, mid_global_diff_rms, energy_ratio_min=0.35
+            )
+            h_pass = _is_percussive_window(
+                h_seg, hi_global_rms, h_r_seg, h_d_seg, hi_global_diff_rms, energy_ratio_min=0.35
+            )
+            if m_pass or h_pass:
                 s_bpm, s_snr, s_valid, s_band = _estimate_dual_band_window(
-                    m_seg,
-                    h_seg if h_rms >= hi_global_rms * 0.25 else None,
+                    m_seg if m_pass else None,
+                    h_seg if h_pass else None,
                     env_sr,
                     short_min_bpm,
                     max_bpm,
@@ -782,7 +869,7 @@ def analyze_high_bpm(
                 )
                 if s_valid and s_snr >= short_snr_thresh and short_min_bpm <= s_bpm <= max_bpm:
                     short_hits.append(
-                        (s_pos / env_sr, min(duration, (s_pos + s_win_n) / env_sr), s_bpm, s_snr, s_band)
+                        (s_pos / env_sr, min(duration, s_end / env_sr), s_bpm, s_snr, s_band)
                     )
             s_pos += s_hop_n
 

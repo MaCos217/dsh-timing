@@ -25,6 +25,38 @@ from .tempo_v2 import analyze_variable_tempo_v2, VariableTempoResult
 from .quality_check import analyze_audio_quality, AudioQualityResult
 
 
+def _is_buildup_snare_roll(
+    v1: BpmAnalysisResult,
+    v4: Optional[RhythmGameResult],
+    duration: float,
+) -> tuple[bool, float, float]:
+    """Check whether V4 Extratone hits are merely a short EDM pre-drop 32nd-note snare roll (×4 / ×8).
+
+    Returns (is_buildup_roll, total_extratone_duration_sec, peak_bpm).
+    """
+    if not (v4 and v4.extratone_sections):
+        return False, 0.0, 0.0
+    if v1.steady_coverage_pct < 90.0 or v1.alignment_ratio < 8.0 or v1.recommended_bpm <= 0.0:
+        return False, 0.0, 0.0
+
+    total_ext_dur = sum(max(0.0, float(s.end_sec) - float(s.start_sec)) for s in v4.extratone_sections)
+    is_short = (total_ext_dur < 10.0) or (duration > 0.0 and (total_ext_dur / duration) < 0.05)
+    if not is_short:
+        return False, total_ext_dur, 0.0
+
+    base_bpm = float(v1.recommended_bpm)
+    targets = (base_bpm * 4.0, base_bpm * 8.0)
+    all_roll_harmonic = all(
+        any(abs(float(s.peak_bpm) - target) / target <= 0.04 for target in targets if target > 0.0)
+        for s in v4.extratone_sections
+    )
+    if not all_roll_harmonic:
+        return False, total_ext_dur, 0.0
+
+    peak_bpm = max(float(s.peak_bpm) for s in v4.extratone_sections)
+    return True, total_ext_dur, peak_bpm
+
+
 def format_markdown_summary(
     v1: BpmAnalysisResult,
     v2: Optional[VariableTempoResult] = None,
@@ -175,9 +207,11 @@ def format_markdown_summary(
     for n in v1.notes:
         lines.append(f"- {n}")
     if (not high_bpm_mode) and (not auto_routed_to_high_bpm) and v4 and v4.extratone_sections:
-        lines.append(
-            f"- 检测到强 Extratone / 超高速脉冲（最高 ~{v4.max_extratone_bpm:.0f} BPM），如需获取真实高速段 BPM 与红线，建议改用 `analyze_high_bpm` 工具重新分析。"
-        )
+        is_roll, _, _ = _is_buildup_snare_roll(v1, v4, float(info.get("duration", 0.0)))
+        if not is_roll:
+            lines.append(
+                f"- 检测到强 Extratone / 超高速脉冲（最高 ~{v4.max_extratone_bpm:.0f} BPM），如需获取真实高速段 BPM 与红线，建议改用 `analyze_high_bpm` 工具重新分析。"
+            )
 
     if html_path:
         lines.append(f"\n交互式 HTML 核验台（支持 osu! / Phigros RPE / Malody / StepMania 一键导出）：`{html_path}`")
@@ -366,12 +400,27 @@ def run_analysis_ex(
             )
             auto_routed = True
         else:
-            # Run V4 once; unconditionally upgrade if V4 detects strong Extratone pulses (>=950 BPM),
+            # Run V4 once; upgrade if V4 detects real Extratone pulses (>=950 BPM),
             # or if probe is in the 700–900 BPM buffer zone with low V1 confidence.
+            # Intercept short EDM pre-drop 32nd-note snare rolls (×4 / ×8 of a high-confidence steady V1 BPM).
             v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio, sr=sr) if enable_v4 else None
             has_extratone = bool(v4 and v4.extratone_sections)
             in_buffer_low_conf = (probe_mid_top_bpm >= 700.0) and (v1.confidence == "低")
-            if has_extratone or in_buffer_low_conf:
+
+            should_upgrade = False
+            if in_buffer_low_conf:
+                should_upgrade = True
+            elif has_extratone:
+                is_roll, roll_dur, roll_peak_bpm = _is_buildup_snare_roll(v1, v4, float(info.duration))
+                if is_roll:
+                    v4.notes.append(
+                        f"检测到短时 32 分音符滚奏（~{roll_peak_bpm:.0f} BPM，累计 {roll_dur:.1f}s），"
+                        "已判定为常规恒速曲 Build-up 段落，未升级高速管线。"
+                    )
+                else:
+                    should_upgrade = True
+
+            if should_upgrade:
                 dual_envs = compute_dual_band_envelopes(audio, sr=sr)
                 high_res = analyze_high_bpm(
                     audio=audio,

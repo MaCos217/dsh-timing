@@ -248,6 +248,63 @@ def _gauss(x: float, mu: float, sigma: float) -> float:
     return float(np.exp(-0.5 * ((x - mu) / sigma) ** 2))
 
 
+def _is_simple_octave_or_half_ratio(bpm_a: float, bpm_b: float, tol: float = 0.05) -> bool:
+    """Return True if bpm_a and bpm_b are simply a half/double/octave pulse-layer multiple (×2, ×4, ×8)."""
+    lo = min(bpm_a, bpm_b)
+    hi = max(bpm_a, bpm_b)
+    if lo <= 0.0:
+        return False
+    ratio = hi / lo
+    return any(abs(ratio - mult) / mult <= tol for mult in (2.0, 4.0, 8.0))
+
+
+def _is_true_speedcore_or_sv(v2: Optional[VariableTempoResult]) -> bool:
+    """Require either a reliable high-BPM segment (>=260 BPM, not low_confidence)
+    or genuine multi-segment substantial tempo changes (excluding mere half-time / octave switches).
+    """
+    if not (v2 and v2.is_variable):
+        return False
+
+    segments = getattr(v2, "segments", None) or []
+    reliable_segs = [
+        s for s in segments
+        if s.segment_type != "break"
+        and not getattr(s, "low_confidence", False)
+        and s.p85_ms <= 120.0
+        and s.mean_bpm > 0.0
+    ]
+    if not reliable_segs:
+        return False
+
+    # Condition 1: Valid high-confidence high-BPM segment (>= 260 BPM)
+    if any(max(s.mean_bpm, s.start_bpm, s.end_bpm) >= 260.0 for s in reliable_segs):
+        return True
+
+    # Condition 2a: Reliable continuous ramp (accelerando / ritardando) with >= 8% BPM change
+    for s in reliable_segs:
+        if s.segment_type in ("accelerando", "ritardando"):
+            lo = min(s.start_bpm, s.end_bpm)
+            hi = max(s.start_bpm, s.end_bpm)
+            if lo > 0.0 and (hi - lo) / lo >= 0.08 and (hi - lo) >= 10.0:
+                return True
+
+    # Condition 2b: Multi-segment substantial tempo shifts (not mere half/double/octave/same-pulse switches)
+    if len(reliable_segs) >= 2:
+        for i in range(1, len(reliable_segs)):
+            prev = reliable_segs[i - 1]
+            curr = reliable_segs[i]
+            if getattr(curr, "same_pulse_as_prev", False):
+                continue
+            lo = min(prev.mean_bpm, curr.mean_bpm)
+            hi = max(prev.mean_bpm, curr.mean_bpm)
+            if lo <= 0.0:
+                continue
+            if (hi - lo) >= 10.0 and ((hi - lo) / lo) >= 0.08 and not _is_simple_octave_or_half_ratio(lo, hi):
+                return True
+
+    return False
+
+
 def _classify_genre_heuristic(
     v1: BpmAnalysisResult,
     v2: Optional[VariableTempoResult],
@@ -255,7 +312,7 @@ def _classify_genre_heuristic(
 ) -> list[GenrePrediction]:
     """Zero-dependency acoustic fingerprint sub-genre scoring across 14 electronic/rhythm-game/pop genres."""
     bpm = v2.bpm_median if (v2 and v2.is_variable) else v1.recommended_bpm
-    is_var = bool(v2 and v2.is_variable)
+    is_speedcore_sv = _is_true_speedcore_or_sv(v2)
     fof = prof.four_on_floor_score
     sub = prof.sub_bass_ratio
     bright = prof.brightness_hz
@@ -277,7 +334,7 @@ def _classify_genre_heuristic(
         ),
         (
             "Rhythm Game Electronic / Speedcore-SV",
-            (2.9 if is_var else 0.7) * (0.65 + 0.35 * loud_edm) * (0.6 + 0.4 * _gauss(bright, 2400, 1200)),
+            (2.9 if is_speedcore_sv else 0.7) * (0.65 + 0.35 * loud_edm) * (0.6 + 0.4 * _gauss(bright, 2400, 1200)),
             "显著变速/加速结构 + 高响度音游电音编曲",
         ),
         (
