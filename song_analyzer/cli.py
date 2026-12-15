@@ -57,6 +57,50 @@ def _is_buildup_snare_roll(
     return True, total_ext_dur, peak_bpm
 
 
+def _reconcile_steady_octave_v2(
+    v1: BpmAnalysisResult,
+    v2: Optional[VariableTempoResult],
+) -> bool:
+    """Fold V2 back to V1 steady single-redline when there are no high_bpm segments, V1 is locked steady,
+    and all reliable non-break V2 segments are constant within ±3% of {0.5, 1.0, 2.0} × v1.recommended_bpm.
+    """
+    if not (v2 and v2.is_variable):
+        return False
+    if v1.steady_coverage_pct < 90.0 or v1.alignment_ratio < 8.0 or v1.recommended_bpm <= 0.0:
+        return False
+    if any(s.segment_type == "high_bpm" for s in (v2.segments or [])):
+        return False
+
+    valid_segs = [
+        s for s in (v2.segments or [])
+        if s.segment_type != "break"
+        and not getattr(s, "low_confidence", False)
+        and s.p85_ms <= 120.0
+    ]
+    if not valid_segs:
+        return False
+
+    base_bpm = float(v1.recommended_bpm)
+    octave_targets = (base_bpm * 0.5, base_bpm, base_bpm * 2.0)
+    all_constant_octave = all(
+        s.segment_type == "constant"
+        and any(abs(float(s.mean_bpm) - target) / target <= 0.03 for target in octave_targets if target > 0.0)
+        for s in valid_segs
+    )
+    if not all_constant_octave:
+        return False
+
+    distinct_bpms = sorted({round(float(s.mean_bpm), 1) for s in valid_segs})
+    bpm_desc = " / ".join(f"{b:g}" for b in distinct_bpms)
+    v2.is_variable = False
+    v2.tempo_mode = "恒速"
+    v2.notes.append(
+        f"V2 有效段均为恒速半拍/倍频拍感变体（{bpm_desc} BPM，对应主速 {base_bpm:g} BPM 的 0.5×/1×/2×），"
+        "已自动归并回 V1 恒速单红线（忽略低置信尾奏/碎片分段）。"
+    )
+    return True
+
+
 def format_markdown_summary(
     v1: BpmAnalysisResult,
     v2: Optional[VariableTempoResult] = None,
@@ -298,6 +342,7 @@ def run_high_bpm_analysis(
         override_min_bpm=300.0,
         dual_envelopes=dual_envs,
     )
+    _reconcile_steady_octave_v2(v1, v2)
     v3 = (
         analyze_style_v3(audio, sr, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
         if enable_v3
@@ -440,6 +485,7 @@ def run_analysis_ex(
                 auto_routed = True
                 v4 = None  # Recompute V4 below with the fused high-BPM V2 redlines
 
+    _reconcile_steady_octave_v2(v1, v2)
     v3 = (
         analyze_style_v3(audio, sr, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
         if enable_v3

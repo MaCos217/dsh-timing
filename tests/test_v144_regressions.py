@@ -48,12 +48,11 @@ def _synth_broadband_kicks(sr: int, dur: float, bpm: float, amp: float = 1.0, br
 
 
 class TestV144Regressions(unittest.TestCase):
-    def test_version_1_4_4(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.4.4")
+    def test_version_sync_v144_plus(self) -> None:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.4.4")
+        self.assertEqual(song_analyzer.__version__, pkg["version"])
 
     def test_pure_midband_beating_blocked_in_probe_and_high_bpm(self) -> None:
         sr = 44100

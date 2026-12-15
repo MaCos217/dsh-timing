@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.4.5] - 2026-12-16
+
+### Fixed
+- **4 分频段噪声底防误杀中高速段（`song_analyzer/high_bpm.py`）**：将 `_estimate_window_bpm()` 各子频段噪声底改为 `min(local_median, global_median)`，避免 `900–1600 BPM` 中高速段因局部中位数偏高导致 SNR 骤降误杀《2022》中的 `1012 / 1024 / 1090 / 1371 BPM` 段；同时将三频段宽带门控默认阈值微调至 `sub_mid_min=0.12, hi_mid_min=0.02`。
+- **残差复检补齐宽带打击乐与尾奏淡出门控（`song_analyzer/high_bpm.py`）**：`_residual_recheck_bad_segment()` 接入三频段宽带脉冲校验与窗口能量/曲末淡出尾奏过滤，防止 `--high-bpm` 模式下在曲末淡出尾奏误救回假高速段。
+- **纯倍频拍感变体 + 低置信尾奏自动归并回 V1（`song_analyzer/cli.py`）**：当无 `high_bpm` 段且 V1 已高置信锁死恒速（`steady_coverage_pct >= 90%` 且 `alignment_ratio >= 8.0`）时，若 V2 剔除 `low_confidence` 不可靠段后剩余有效段均为 `constant` 且 BPM 均落在 `v1.recommended_bpm` 的 `{0.5, 1.0, 2.0}` 倍频（±3%）内，自动将 `v2.is_variable` 置为 `False`、`primary_source` 归回 `"v1"` 并记录诊断说明。
+- **OGG（Opus-in-OGG）解码回退加固（`song_analyzer/audio_io.py`）**：`miniaudio` 解码 `.ogg` 失败时，即使仅有 `ffmpeg` 而缺少 `ffprobe` 也可自动回退解码，并针对 Opus-in-OGG 给出更清晰的报错提示。
+
 ## [1.4.4] - 2026-12-15
 
 ### Fixed

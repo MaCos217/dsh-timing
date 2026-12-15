@@ -175,10 +175,10 @@ def _window_has_broadband_percussion(
     band3: Optional[dict],
     t0: float,
     t1: float,
-    sub_mid_min: float = 0.15,
-    hi_mid_min: float = 0.03,
+    sub_mid_min: float = 0.12,
+    hi_mid_min: float = 0.02,
 ) -> bool:
-    """Reject pure mid-band drumless melody/pad windows (sub/mid < 0.15 AND hi/mid < 0.03)."""
+    """Reject pure mid-band drumless melody/pad windows (sub/mid < 0.12 AND hi/mid < 0.02)."""
     if not band3:
         return True
     n_frames = int(band3.get("n_frames", 0))
@@ -186,8 +186,8 @@ def _window_has_broadband_percussion(
     if n_frames <= 0 or frame_sr <= 0.0:
         return True
 
-    i0 = max(0, min(n_frames - 1, int(math.floor(t0 * frame_sr))))
-    i1 = max(i0 + 1, min(n_frames, int(math.ceil(t1 * frame_sr))))
+    i0 = max(0, min(n_frames - 1, int(math.ceil(t0 * frame_sr))))
+    i1 = max(i0 + 1, min(n_frames, int(math.floor(t1 * frame_sr))))
     mid_e = float(band3["mid_cs"][i1] - band3["mid_cs"][i0])
     if mid_e <= 1e-12:
         return False
@@ -389,8 +389,8 @@ def _estimate_window_bpm(
     band_len = len(band_mag)
     global_noise_floor = float(np.median(band_mag)) + 1e-12
 
-    # Split [min_bpm, max_bpm] into BAND_COUNT=4 equal sub-bands for local median noise floors
-    # to avoid penalizing 2000+ BPM ultra-high peaks due to natural high-frequency spectral roll-off.
+    # Split [min_bpm, max_bpm] into BAND_COUNT=4 equal sub-bands and take min(local_median, global_median)
+    # so 2000+ BPM high-frequency roll-off is not penalized while 900-1600 BPM bands are never over-penalized.
     BAND_COUNT = 4
     edges = np.linspace(i_lo, i_hi + 1, BAND_COUNT + 1, dtype=np.int32)
     sub_floors: list[float] = []
@@ -398,7 +398,8 @@ def _estimate_window_bpm(
         s_i = int(edges[b_idx])
         e_i = int(edges[b_idx + 1])
         if e_i > s_i:
-            sub_floors.append(float(np.median(mag[s_i:e_i])) + 1e-12)
+            local_med = float(np.median(mag[s_i:e_i])) + 1e-12
+            sub_floors.append(min(local_med, global_noise_floor))
         else:
             sub_floors.append(global_noise_floor)
 
@@ -1117,16 +1118,21 @@ def _residual_recheck_bad_segment(
 
     mid_mod = dual["mid_mod"]
     hi_mod = dual["hi_mod"]
+    band3 = dual.get("band3")
     env_sr = dual["env_sr"]
+    total_dur = len(mid_mod) / float(env_sr)
     i0 = max(0, int(round(seg.start_sec * env_sr)))
     i1 = min(len(mid_mod), int(round(seg.end_sec * env_sr)))
     if i1 - i0 < int(1.5 * env_sr):
         return []
 
     mid_global_rms = float(np.sqrt(np.mean(mid_mod * mid_mod))) + 1e-12
+    hi_global_rms = float(np.sqrt(np.mean(hi_mod * hi_mod))) + 1e-12 if hi_mod is not None else 1e-12
     seg_rms = float(np.sqrt(np.mean(mid_mod[i0:i1] * mid_mod[i0:i1])))
-    if seg_rms < mid_global_rms * 0.25:
+    if seg_rms < mid_global_rms * 0.35:
         return []  # Quiet/silent section, do not force high-BPM
+    if seg.end_sec >= total_dur - 3.0 and seg_rms < mid_global_rms * 0.45:
+        return []  # End-of-track low-energy fade-out outro
 
     search_lo = max(300.0, float(min_bpm))
     search_hi = max(search_lo + 10.0, float(max_bpm))
@@ -1139,13 +1145,33 @@ def _residual_recheck_bad_segment(
     pos = i0
     while pos + int(win_n * 0.75) <= i1:
         end = min(i1, pos + win_n)
+        t0 = pos / env_sr
+        t1 = end / env_sr
+        if not _window_has_broadband_percussion(band3, t0, t1):
+            pos += hop_n
+            continue
+
         m_sub = mid_mod[pos:end]
         h_sub = hi_mod[pos:end] if hi_mod is not None else None
+        m_sub_rms = float(np.sqrt(np.mean(m_sub * m_sub)))
+        h_sub_rms = float(np.sqrt(np.mean(h_sub * h_sub))) if h_sub is not None else 0.0
+        min_ratio = 0.45 if t1 >= total_dur - 3.0 else 0.35
+        m_ok = m_sub_rms >= mid_global_rms * min_ratio
+        h_ok = h_sub is not None and h_sub_rms >= hi_global_rms * min_ratio
+        if not m_ok and not h_ok:
+            pos += hop_n
+            continue
+
         bpm, snr, ok, band = _estimate_dual_band_window(
-            m_sub, h_sub, env_sr, search_lo, search_hi, n_fft=DEFAULT_WIN_NFFT
+            m_sub if m_ok else None,
+            h_sub if h_ok else None,
+            env_sr,
+            search_lo,
+            search_hi,
+            n_fft=DEFAULT_WIN_NFFT,
         )
         if ok and snr >= snr_relaxed and search_lo <= bpm <= search_hi:
-            hits.append((pos / env_sr, end / env_sr, bpm, snr, band))
+            hits.append((t0, t1, bpm, snr, band))
         pos += hop_n
 
     if not hits:

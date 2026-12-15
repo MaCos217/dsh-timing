@@ -48,9 +48,15 @@ class AudioInfo:
 def _missing_ffmpeg_message(path: str, tool_name: str, miniaudio_err: Optional[Exception] = None) -> str:
     ext = os.path.splitext(path)[1].lower() or "未知格式"
     detail = f"（miniaudio 报错：{miniaudio_err}）" if miniaudio_err else ""
+    if ext == ".ogg":
+        return (
+            f"无法解码 OGG 音频，且系统未找到 `{tool_name}`{detail}。"
+            "内置 miniaudio (stb_vorbis) 仅支持 Vorbis 编码的 .ogg；"
+            "若文件为 Opus-in-OGG 等编码，请安装 ffmpeg/ffprobe 并加入系统 PATH 以自动回退解码。"
+        )
     return (
         f"无法解码音频（{ext}），且系统未找到 `{tool_name}`{detail}。"
-        f"MP3 / WAV / FLAC / OGG 无需安装 ffmpeg，仅 m4a / aac / opus / wma 等冷门格式才需要安装 ffmpeg 并加入系统 PATH。"
+        f"MP3 / WAV / FLAC / Vorbis-OGG 无需安装 ffmpeg，仅 Opus-in-OGG / m4a / aac / opus / wma 等格式才需要安装 ffmpeg 并加入系统 PATH。"
     )
 
 
@@ -107,6 +113,23 @@ def _probe_with_miniaudio(path: str) -> AudioInfo:
 def _probe_with_ffprobe(path: str, miniaudio_err: Optional[Exception] = None) -> AudioInfo:
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
+        # If ffmpeg is installed without ffprobe, allow fallback decoding via ffmpeg with basic metadata
+        if shutil.which("ffmpeg"):
+            ext = os.path.splitext(path)[1].lstrip(".").lower() or "unknown"
+            codec = "opus" if ext == "ogg" else ext
+            is_lossy = codec in LOSSY_CODECS or ext == "ogg"
+            return AudioInfo(
+                path=os.path.abspath(path),
+                filename=os.path.basename(path),
+                sample_rate=44100,
+                channels=2,
+                duration=0.0,
+                codec=codec,
+                container=ext,
+                bitrate_kbps=None,
+                is_lossy=is_lossy,
+                encoder_delay_warning=ENCODER_DELAY_HINTS_MS.get(codec) if is_lossy else None,
+            )
         raise RuntimeError(_missing_ffmpeg_message(path, "ffprobe", miniaudio_err))
 
     cmd = [
@@ -207,7 +230,12 @@ def _decode_with_ffmpeg(path: str, target_sr: int, miniaudio_err: Optional[Excep
         "-f", "f32le",
         "pipe:1",
     ]
-    proc = subprocess.run(cmd, capture_output=True, check=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, check=True)
+    except subprocess.CalledProcessError as exc:
+        stderr_txt = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        ma_part = f"；miniaudio 报错：{miniaudio_err}" if miniaudio_err else ""
+        raise RuntimeError(f"ffmpeg 回退解码失败（{os.path.basename(path)}）：{stderr_txt or exc}{ma_part}") from exc
     return np.frombuffer(proc.stdout, dtype=np.float32).astype(np.float64)
 
 
