@@ -19,9 +19,9 @@ from .high_bpm import (
 )
 from .hpss import extract_onset_features
 from .report_html import generate_html_report
-from .rhythm_v4 import analyze_rhythm_game_v4, RhythmGameResult
+from .rhythm_v4 import analyze_rhythm_game_v4, RhythmGameResult, _build_chart_exports
 from .style_v3 import analyze_style_v3, StyleAnalysisResult
-from .tempo_v2 import analyze_variable_tempo_v2, VariableTempoResult
+from .tempo_v2 import analyze_variable_tempo_v2, TempoSegment, TimingPoint, VariableTempoResult
 from .quality_check import analyze_audio_quality, AudioQualityResult
 
 
@@ -92,12 +92,43 @@ def _reconcile_steady_octave_v2(
 
     distinct_bpms = sorted({round(float(s.mean_bpm), 1) for s in valid_segs})
     bpm_desc = " / ".join(f"{b:g}" for b in distinct_bpms)
+    total_dur = float(v1.audio_info.get("duration", 0.0)) if isinstance(v1.audio_info, dict) else 0.0
+    if total_dur <= 0.0 and v2.segments:
+        total_dur = max(float(s.end_sec) for s in v2.segments)
+    beat_len_ms = 60000.0 / base_bpm
+    beat_count = max(1, int(round(total_dur * base_bpm / 60.0))) if total_dur > 0.0 else 1
+
     v2.is_variable = False
     v2.tempo_mode = "恒速"
-    v2.notes.append(
+    v2.bpm_min = round(base_bpm, 2)
+    v2.bpm_max = round(base_bpm, 2)
+    v2.bpm_median = round(base_bpm, 2)
+    v2.segments = [
+        TempoSegment(
+            start_sec=0.0,
+            end_sec=round(total_dur, 2),
+            start_bpm=round(base_bpm, 2),
+            end_bpm=round(base_bpm, 2),
+            mean_bpm=round(base_bpm, 2),
+            offset_ms=round(float(v1.offset_ms), 2),
+            segment_type="constant",
+            beat_count=beat_count,
+            p85_ms=round(float(v1.p85_ms), 2),
+            low_confidence=False,
+        )
+    ]
+    v2.timing_points = [
+        TimingPoint(
+            time_ms=round(float(v1.offset_ms), 2),
+            bpm=round(base_bpm, 2),
+            beat_length_ms=round(beat_len_ms, 6),
+            osu_line=v1.osu_timing_point,
+        )
+    ]
+    v2.notes = [
         f"V2 有效段均为恒速半拍/倍频拍感变体（{bpm_desc} BPM，对应主速 {base_bpm:g} BPM 的 0.5×/1×/2×），"
         "已自动归并回 V1 恒速单红线（忽略低置信尾奏/碎片分段）。"
-    )
+    ]
     return True
 
 
@@ -485,7 +516,9 @@ def run_analysis_ex(
                 auto_routed = True
                 v4 = None  # Recompute V4 below with the fused high-BPM V2 redlines
 
-    _reconcile_steady_octave_v2(v1, v2)
+    reconciled = _reconcile_steady_octave_v2(v1, v2)
+    if reconciled and v4 is not None:
+        v4.chart_exports = _build_chart_exports(v1, v2, v4.meter_numerator)
     v3 = (
         analyze_style_v3(audio, sr, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
         if enable_v3

@@ -1131,8 +1131,8 @@ def _residual_recheck_bad_segment(
     seg_rms = float(np.sqrt(np.mean(mid_mod[i0:i1] * mid_mod[i0:i1])))
     if seg_rms < mid_global_rms * 0.35:
         return []  # Quiet/silent section, do not force high-BPM
-    if seg.end_sec >= total_dur - 3.0 and seg_rms < mid_global_rms * 0.45:
-        return []  # End-of-track low-energy fade-out outro
+    if seg.start_sec >= total_dur - 15.0 and seg_rms < mid_global_rms * 0.55:
+        return []  # End-of-track low-energy fade-out outro (last 15s)
 
     search_lo = max(300.0, float(min_bpm))
     search_hi = max(search_lo + 10.0, float(max_bpm))
@@ -1155,7 +1155,7 @@ def _residual_recheck_bad_segment(
         h_sub = hi_mod[pos:end] if hi_mod is not None else None
         m_sub_rms = float(np.sqrt(np.mean(m_sub * m_sub)))
         h_sub_rms = float(np.sqrt(np.mean(h_sub * h_sub))) if h_sub is not None else 0.0
-        min_ratio = 0.45 if t1 >= total_dur - 3.0 else 0.35
+        min_ratio = 0.55 if t0 >= total_dur - 15.0 else 0.35
         m_ok = m_sub_rms >= mid_global_rms * min_ratio
         h_ok = h_sub is not None and h_sub_rms >= hi_global_rms * min_ratio
         if not m_ok and not h_ok:

@@ -2,6 +2,12 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.4.6] - 2026-12-16
+
+### Fixed
+- **V2 归并回 V1 时彻底收口红线与诊断文本（`song_analyzer/cli.py`）**：当 V2 触发纯半拍/倍频变体自动归并回 V1 恒速单红线（`v2.is_variable = False`）时，同步将 `v2.segments` 与 `v2.timing_points` 收口为与 V1 一致的单段单条恒速红线、清理 `v2.notes` 中旧的多条红线/低置信尾奏提示，并同步刷新 `v4.chart_exports`，确保 `primary_source == "v1"` 时全文摘要与所有制谱导出仅输出 1 条恒速红线。
+- **收紧残差复检曲末 15 秒淡出尾奏过滤（`song_analyzer/high_bpm.py`）**：`_residual_recheck_bad_segment()` 对位于曲末最后 15 秒内（`t_start >= duration - 15.0`）且能量低于 `0.55 * global_rms` 的淡出尾奏直接跳过复检，消除 `--high-bpm` 强制模式在曲末淡出尾奏误救回假高速段；主扫描噪声底与宽带阈值保持不变，确保《2022》类真实高速曲零回归。
+
 ## [1.4.5] - 2026-12-16
 
 ### Fixed

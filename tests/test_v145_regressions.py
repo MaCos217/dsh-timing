@@ -88,12 +88,12 @@ def _make_v2(is_variable: bool, segments: list[TempoSegment], bpm_median: float 
 
 
 class TestV145Regressions(unittest.TestCase):
-    def test_version_1_4_5(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.4.5")
+    def test_version_1_4_6(self) -> None:
+        self.assertEqual(song_analyzer.__version__, "1.4.6")
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.4.5")
+        self.assertEqual(pkg["version"], "1.4.6")
 
     def test_min_local_global_noise_floor_preserves_mid_high_bpm_snr(self) -> None:
         # Synthesize a 2s modulation envelope with a 1024 BPM (17.067 Hz) pulse train
@@ -136,11 +136,11 @@ class TestV145Regressions(unittest.TestCase):
         bad_mid = TempoSegment(4.0, 8.0, 174.0, 174.0, 174.0, 0.0, "constant", 12, 180.0, low_confidence=True)
         self.assertEqual(_residual_recheck_bad_segment(bad_mid, dual, 300.0, 3200.0), [])
 
-        # 2. Low-energy outro fade-out [12s, 15s] must be rejected by residual recheck
+        # 2. Low-energy outro fade-out in last 15s (< 0.55 * global_rms) must be rejected by residual recheck
         bad_outro = TempoSegment(12.0, 15.0, 174.0, 120.0, 145.0, 0.0, "ritardando", 7, 200.0, low_confidence=True)
         self.assertEqual(_residual_recheck_bad_segment(bad_outro, dual, 300.0, 3200.0), [])
 
-        # 3. Real broadband 1200 BPM segment [8s, 12s] must be recovered
+        # 3. Real broadband 1200 BPM segment [8s, 12s] with full energy must still be recovered even within last 15s
         bad_real = TempoSegment(8.0, 12.0, 174.0, 174.0, 174.0, 0.0, "constant", 12, 180.0, low_confidence=True)
         recovered = _residual_recheck_bad_segment(bad_real, dual, 300.0, 3200.0)
         self.assertTrue(
@@ -149,6 +149,8 @@ class TestV145Regressions(unittest.TestCase):
         )
 
     def test_reconcile_steady_octave_v2_folds_back_to_v1(self) -> None:
+        from song_analyzer.tempo_v2 import TimingPoint
+
         v1 = _make_v1(bpm=174.0, steady_pct=100.0, align_ratio=15.13)
 
         # Case A: 87 <-> 174 constant octave variants + low_confidence outro ritardando -> fold back to v1
@@ -162,10 +164,23 @@ class TestV145Regressions(unittest.TestCase):
             ],
             bpm_median=174.0,
         )
+        v2_octave.timing_points = [
+            TimingPoint(70.0, 174.0, 344.827586, "70,344.827586,4,2,0,100,1,0"),
+            TimingPoint(60000.0, 87.0, 689.655172, "60000,689.655172,4,2,0,100,1,0"),
+            TimingPoint(95000.0, 174.0, 344.827586, "95000,344.827586,4,2,0,100,1,0"),
+            TimingPoint(305000.0, 145.0, 413.793103, "305000,413.793103,4,2,0,100,1,0"),
+        ]
+        v2_octave.notes = ["检测到阶梯变速，生成 6 条 osu! 红线。"]
+
         folded = _reconcile_steady_octave_v2(v1, v2_octave)
         self.assertTrue(folded)
         self.assertFalse(v2_octave.is_variable)
         self.assertEqual(v2_octave.tempo_mode, "恒速")
+        self.assertEqual(len(v2_octave.segments), 1)
+        self.assertEqual(v2_octave.segments[0].mean_bpm, 174.0)
+        self.assertEqual(len(v2_octave.timing_points), 1)
+        self.assertEqual(v2_octave.timing_points[0].osu_line, v1.osu_timing_point)
+        self.assertFalse(any("生成 6 条" in n for n in v2_octave.notes))
         self.assertTrue(any("半拍/倍频" in n for n in v2_octave.notes))
 
         # Case B: Real variable tempo (174 -> 140) must NOT be folded back
