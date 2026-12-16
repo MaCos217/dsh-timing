@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -18,7 +18,7 @@ const VENV_PYTHON = process.platform === 'win32'
   ? path.join(VENV_DIR, 'Scripts', 'python.exe')
   : path.join(VENV_DIR, 'bin', 'python')
 
-const DEPS_CHECK_CODE = 'import numpy, scipy, miniaudio, av'
+const DEPS_CHECK_CODE = 'import numpy, scipy, miniaudio'
 const PY3_INFO_CODE = 'import os, sys; assert sys.version_info >= (3, 9); print(os.path.realpath(sys.executable))'
 const CHECK_TIMEOUT_MS = 15_000
 const VENV_CREATE_TIMEOUT_MS = 300_000
@@ -244,8 +244,12 @@ async function bootstrapPrivateVenv(candidates, { isCustomBase = false } = {}) {
     } catch (err) {
       const msg = formatExecError(err)
       failures.push(`${baseDesc} (pip 安装 wheel 失败): ${msg}`)
-      console.error(`[dsh-timing] ${baseDesc} 安装预编译 wheel 失败（可能该 Python 版本暂无成熟 wheel），已清理半成品 venv 并尝试下一个候选...`)
-      cleanVenvDir()
+      if (needCreate) {
+        console.error(`[dsh-timing] ${baseDesc} 安装预编译 wheel 失败（可能该 Python 版本暂无成熟 wheel），已清理半成品 venv 并尝试下一个候选...`)
+        cleanVenvDir()
+      } else {
+        console.error(`[dsh-timing] ${baseDesc} 在已有 venv 中安装依赖失败，保留现有 venv 并继续尝试下一个候选...`)
+      }
       continue
     }
 
@@ -253,8 +257,12 @@ async function bootstrapPrivateVenv(candidates, { isCustomBase = false } = {}) {
     if (!verify.ok) {
       const msg = formatExecError(verify.error)
       failures.push(`${baseDesc} (依赖导入校验失败): ${msg}`)
-      console.error(`[dsh-timing] ${baseDesc} 依赖导入校验未通过，已清理半成品 venv 并尝试下一个候选...`)
-      cleanVenvDir()
+      if (needCreate) {
+        console.error(`[dsh-timing] ${baseDesc} 依赖导入校验未通过，已清理半成品 venv 并尝试下一个候选...`)
+        cleanVenvDir()
+      } else {
+        console.error(`[dsh-timing] ${baseDesc} 依赖导入校验未通过，保留现有 venv 避免误删...`)
+      }
       continue
     }
 
@@ -341,27 +349,121 @@ async function resolvePythonRuntime() {
   return ensurePrivateVenv(usableCandidates)
 }
 
+function encodePcm16Wav(channelData, sampleRate) {
+  const numChannels = Math.max(1, channelData.length)
+  const numFrames = channelData[0]?.length || 0
+  const bytesPerSample = 2
+  const blockAlign = numChannels * bytesPerSample
+  const dataSize = numFrames * blockAlign
+  const buf = Buffer.allocUnsafe(44 + dataSize)
+
+  buf.write('RIFF', 0)
+  buf.writeUInt32LE(36 + dataSize, 4)
+  buf.write('WAVE', 8)
+  buf.write('fmt ', 12)
+  buf.writeUInt32LE(16, 16) // PCM fmt chunk size
+  buf.writeUInt16LE(1, 20) // PCM format
+  buf.writeUInt16LE(numChannels, 22)
+  buf.writeUInt32LE(sampleRate, 24)
+  buf.writeUInt32LE(sampleRate * blockAlign, 28)
+  buf.writeUInt16LE(blockAlign, 32)
+  buf.writeUInt16LE(16, 34)
+  buf.write('data', 36)
+  buf.writeUInt32LE(dataSize, 40)
+
+  let offset = 44
+  for (let i = 0; i < numFrames; i++) {
+    for (let ch = 0; ch < numChannels; ch++) {
+      let s = channelData[ch][i] || 0
+      if (s > 1) s = 1
+      else if (s < -1) s = -1
+      buf.writeInt16LE(s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), offset)
+      offset += 2
+    }
+  }
+  return buf
+}
+
+async function decodeOggToTempWav(audioPath) {
+  const { OggVorbisDecoder } = await import('@wasm-audio-decoders/ogg-vorbis')
+  const decoder = new OggVorbisDecoder()
+  try {
+    await decoder.ready
+    const raw = readFileSync(audioPath)
+    const { channelData, sampleRate, errors } = await decoder.decodeFile(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength))
+    if (!channelData || !channelData.length || !channelData[0]?.length) {
+      const errMsg = errors?.length ? errors.map((e) => e.message || String(e)).join('; ') : 'empty decoded output'
+      throw new Error(`WASM OGG 解码失败：${errMsg}`)
+    }
+    const tmpDir = path.join(os.tmpdir(), `dsh-timing-ogg-${randomBytes(6).toString('hex')}`)
+    mkdirSync(tmpDir, { recursive: true })
+    const stem = path.basename(audioPath, path.extname(audioPath))
+    const wavPath = path.join(tmpDir, `${stem}.wav`)
+    writeFileSync(wavPath, encodePcm16Wav(channelData, sampleRate || 44100))
+    return { tmpDir, wavPath }
+  } finally {
+    try {
+      decoder.free()
+    } catch {
+      // ignore wasm free error
+    }
+  }
+}
+
 async function runPythonWrapper(audioPath, outputDir, { highBpm = false, autoHighBpm = true, minBpm, maxBpm } = {}) {
   const [bin, prefix] = await resolvePythonRuntime()
-  const scriptArgs = [WRAPPER_SCRIPT, audioPath]
-  if (outputDir) {
-    scriptArgs.push(outputDir)
-  }
-  if (highBpm) {
-    scriptArgs.push('--high-bpm')
-    if (minBpm !== undefined && minBpm !== null) {
-      scriptArgs.push('--min-bpm', String(minBpm))
+  const buildArgs = (targetAudio, targetOutDir) => {
+    const scriptArgs = [WRAPPER_SCRIPT, targetAudio]
+    if (targetOutDir) {
+      scriptArgs.push(targetOutDir)
     }
-    if (maxBpm !== undefined && maxBpm !== null) {
-      scriptArgs.push('--max-bpm', String(maxBpm))
+    if (highBpm) {
+      scriptArgs.push('--high-bpm')
+      if (minBpm !== undefined && minBpm !== null) {
+        scriptArgs.push('--min-bpm', String(minBpm))
+      }
+      if (maxBpm !== undefined && maxBpm !== null) {
+        scriptArgs.push('--max-bpm', String(maxBpm))
+      }
+    } else if (autoHighBpm === false) {
+      scriptArgs.push('--no-auto-high-bpm')
     }
-  } else if (autoHighBpm === false) {
-    scriptArgs.push('--no-auto-high-bpm')
+    return scriptArgs
   }
-  return execFileAsync(bin, [...prefix, ...scriptArgs], {
-    cwd: __dirname,
-    env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-  })
+
+  try {
+    return await execFileAsync(bin, [...prefix, ...buildArgs(audioPath, outputDir)], {
+      cwd: __dirname,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+    })
+  } catch (err) {
+    const ext = path.extname(audioPath).toLowerCase()
+    if (ext !== '.ogg' && ext !== '.oga') {
+      throw err
+    }
+    // Pure-WASM fallback for non-standard / chained .ogg files (zero native DLLs, safe under Windows WDAC)
+    let tmpDir = null
+    try {
+      console.error(`[dsh-timing] Python 解码 ${path.basename(audioPath)} 失败，正在尝试纯 WASM OGG 回退解码...`)
+      const decoded = await decodeOggToTempWav(audioPath)
+      tmpDir = decoded.tmpDir
+      const effectiveOutDir = outputDir || path.dirname(audioPath)
+      return await execFileAsync(bin, [...prefix, ...buildArgs(decoded.wavPath, effectiveOutDir)], {
+        cwd: __dirname,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      })
+    } catch {
+      throw err
+    } finally {
+      if (tmpDir) {
+        try {
+          rmSync(tmpDir, { recursive: true, force: true })
+        } catch {
+          // ignore temp cleanup error
+        }
+      }
+    }
+  }
 }
 
 const PREVIEW_WHITELIST = new Map()

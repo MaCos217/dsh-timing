@@ -15,13 +15,8 @@ from scipy.signal import resample_poly
 
 try:
     import miniaudio
-except ImportError:
+except BaseException:
     miniaudio = None  # type: ignore[assignment]
-
-try:
-    import soundfile as sf
-except ImportError:
-    sf = None  # type: ignore[assignment]
 
 
 LOSSY_CODECS = {"mp3", "aac", "opus", "vorbis", "wma", "wmav2", "ac3"}
@@ -208,8 +203,7 @@ def _decode_with_av(path: str, target_sr: int) -> np.ndarray:
 
 
 def _probe_with_soundfile(path: str) -> AudioInfo:
-    if sf is None:
-        raise RuntimeError("soundfile 未安装")
+    import soundfile as sf  # Lazy import so DLL/policy errors never block startup
 
     with open(path, "rb") as f:
         sf_info = sf.info(f)
@@ -320,7 +314,7 @@ def _probe_with_ffprobe(path: str, miniaudio_err: Optional[Exception] = None) ->
 
 
 def probe_audio(path: str) -> AudioInfo:
-    """Inspect audio container/codec metadata: miniaudio -> av (PyAV) -> soundfile -> ffprobe/ffmpeg."""
+    """Inspect audio container/codec metadata: miniaudio -> av (optional) -> soundfile (optional) -> ffprobe/ffmpeg."""
     if not os.path.isfile(path):
         raise FileNotFoundError(f"音频文件不存在: {path}")
 
@@ -333,21 +327,21 @@ def probe_audio(path: str) -> AudioInfo:
 
     try:
         return _probe_with_av(path)
-    except Exception as exc:
-        last_err = exc
+    except BaseException as exc:
+        if isinstance(exc, Exception):
+            last_err = exc
 
-    if sf is not None:
-        try:
-            return _probe_with_soundfile(path)
-        except Exception as exc:
+    try:
+        return _probe_with_soundfile(path)
+    except BaseException as exc:
+        if isinstance(exc, Exception):
             last_err = exc
 
     return _probe_with_ffprobe(path, miniaudio_err=last_err)
 
 
 def _decode_with_soundfile(path: str, target_sr: int) -> np.ndarray:
-    if sf is None:
-        raise RuntimeError("soundfile 未安装")
+    import soundfile as sf  # Lazy import so DLL/policy errors never block startup
 
     with open(path, "rb") as f:
         data, orig_sr = sf.read(f, dtype="float64", always_2d=True)
@@ -409,7 +403,7 @@ def _decode_with_ffmpeg(path: str, target_sr: int, miniaudio_err: Optional[Excep
 
 
 def load_audio(path: str, target_sr: int = 22050) -> tuple[np.ndarray, int, AudioInfo]:
-    """Decode audio into mono float64 waveform in [-1, 1]: miniaudio -> av (PyAV) -> soundfile -> ffmpeg."""
+    """Decode audio into mono float64 waveform in [-1, 1]: miniaudio -> av (optional) -> soundfile (optional) -> ffmpeg."""
     info = probe_audio(path)
 
     last_err: Optional[Exception] = None
@@ -423,14 +417,16 @@ def load_audio(path: str, target_sr: int = 22050) -> tuple[np.ndarray, int, Audi
     if audio is None:
         try:
             audio = _decode_with_av(path, target_sr)
-        except Exception as exc:
-            last_err = exc
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                last_err = exc
 
-    if audio is None and sf is not None:
+    if audio is None:
         try:
             audio = _decode_with_soundfile(path, target_sr)
-        except Exception as exc:
-            last_err = exc
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                last_err = exc
 
     if audio is None:
         audio = _decode_with_ffmpeg(path, target_sr, miniaudio_err=last_err)

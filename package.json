@@ -1,6 +1,6 @@
 {
   "name": "dsh-timing",
-  "version": "1.4.9",
+  "version": "1.4.10",
   "description": "DeepSeek Harness (dsh) plugin for rhythm-game BPM, offset, variable tempo, subdivision/NPS/stop gimmick detection, and offline interactive HTML workbench generation.",
   "icon": "./icon.svg",
   "type": "module",
@@ -56,6 +56,9 @@
     "README.md",
     "LICENSE"
   ],
+  "dependencies": {
+    "@wasm-audio-decoders/ogg-vorbis": "^0.1.16"
+  },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
     "@deepseek-ai/dsh-tools": "*"

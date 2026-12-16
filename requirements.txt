@@ -2,7 +2,6 @@
 numpy>=1.24.0
 scipy>=1.11.0
 miniaudio>=1.59
-av>=12.0.0
 
 # Optional system fallback for uncommon formats (m4a/aac/opus/wma): ffmpeg & ffprobe in PATH
 

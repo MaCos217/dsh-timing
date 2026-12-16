@@ -89,7 +89,7 @@ class TestV147Regressions(unittest.TestCase):
                 decode_file=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("not vorbis")),
                 decode=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("not vorbis")),
             )
-            with patch.object(audio_io, "miniaudio", failing_ma), patch.object(audio_io, "sf", fake_sf):
+            with patch.object(audio_io, "miniaudio", failing_ma), patch.dict("sys.modules", {"soundfile": fake_sf, "av": None}):
                 audio, sr, info = audio_io.load_audio(ogg_path, target_sr=44100)
                 self.assertEqual(sr, 44100)
                 self.assertEqual(info.codec, "opus")

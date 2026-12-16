@@ -2,6 +2,18 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.4.10] - 2026-12-16
+
+### Fixed (Windows 11 Smart App Control / WDAC Hotfix)
+- **移除 `av` 必选依赖、恢复极简核心环境（`requirements.txt`、`index.js`、`song_analyzer/audio_io.py`）**：
+  - 修复 Windows 11 应用程序控制策略（WDAC / Smart App Control）拦截 PyAV 未签名 FFmpeg DLL 导致启动失败与反复重建 venv 的问题；
+  - `requirements.txt` 仅保留核心三件套（`numpy`、`scipy`、`miniaudio`），`index.js` 的 `DEPS_CHECK_CODE` 严格只检查 `import numpy, scipy, miniaudio`；
+  - `audio_io.py` 对 `av`、`soundfile` 等可选回退解码器全部改为 `try ... except BaseException` 懒加载，失败静默跳过；
+  - 修复 `bootstrapPrivateVenv()` 不再因单次依赖导入失败而粗暴删除已有健康 venv。
+- **Node.js 层新增纯 WASM OGG 回退解码（`package.json`、`index.js`）**：
+  - 新增 `@wasm-audio-decoders/ogg-vorbis`（MIT 协议，纯 WASM、零原生 DLL）作为 `.ogg` / `.oga` 解码失败时的自动回退层：解码为临时 `.wav`（保留原文件名用于报告标题）交给 Python 分析并在 `finally` 中自动清理，免 ffmpeg 解通多流/非标 OGG。
+- 完整保留 `v1.4.9` 的 `headline_bpm` 顶层字段及「默认导出红线自动过滤 `low_confidence=True` 段」功能。
+
 ## [1.4.9] - 2026-12-16
 
 ### Added & Fixed
