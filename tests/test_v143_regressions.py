@@ -191,11 +191,11 @@ class TestV143Regressions(unittest.TestCase):
             self.assertIsNone(res["high_bpm"])
             self.assertEqual(res["primary_source"], "v1")
             mock_high_bpm.assert_not_called()
-            self.assertTrue(any("32 分音符滚奏" in n for n in res["v4"].notes))
+            self.assertTrue(any("滚奏" in n for n in res["v4"].notes))
             summary = format_markdown_summary(
                 res["v1"], v2=res["v2"], v4=res["v4"], auto_routed_to_high_bpm=res["auto_routed_to_high_bpm"]
             )
-            self.assertIn("32 分音符滚奏", summary)
+            self.assertIn("滚奏", summary)
             self.assertNotIn("建议改用 `analyze_high_bpm`", summary)
 
         # Case B: 2022-like real high-BPM track (probe < 900, V4 detects 1011 BPM non-harmonic extratone) -> SHOULD auto-route

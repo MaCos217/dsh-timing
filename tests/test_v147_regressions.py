@@ -46,12 +46,11 @@ def _make_v1_low_conf(bpm: float = 126.37) -> BpmAnalysisResult:
 
 
 class TestV147Regressions(unittest.TestCase):
-    def test_version_1_4_7(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.4.7")
+    def test_version_sync_v147_plus(self) -> None:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.4.7")
+        self.assertEqual(song_analyzer.__version__, pkg["version"])
 
     def test_miniaudio_probe_unicode_bytes_fallback_and_soundfile_opus_ogg_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:

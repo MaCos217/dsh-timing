@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.4.8] - 2026-12-16
+
+### Fixed
+- **补齐 `index.js` 的 `soundfile` 自动安装检测**：将 `DEPS_CHECK_CODE` 更新为 `import numpy, scipy, miniaudio, soundfile`，确保老用户在已有私有 venv 上升级插件时自动补装 `soundfile`。
+- **扩展 Build-up 滚奏拦截至 `×12 / ×16` 并加强恒速保护（`song_analyzer/cli.py`）**：
+  - `_is_buildup_snare_roll()` 滚奏倍频范围扩展至 `(4.0, 8.0, 12.0, 16.0)`（±4% 容差），修复 175 BPM 恒速曲（如 *Until Debut!*）中 2100 BPM（`175 × 12`）短时滚奏误升高速管线的问题；
+  - 当融合前基础 `v2` 本身为恒速（`not v2.is_variable`）且 V1 高置信恒速时，短时滚奏拦截阈值放宽至 `< 12.0s` 或占全曲 `< 6%`；《2022》类真高速混合曲仍正常自动升级。
+
 ## [1.4.7] - 2026-12-16
 
 ### Added & Fixed
