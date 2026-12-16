@@ -2,6 +2,11 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.4.11] - 2026-12-16
+
+### Fixed
+- **修复 `_build_chart_exports()` 二次时间窗过滤误吞边界相位对齐红线（`song_analyzer/rhythm_v4.py`）**：直接 1:1 信任已过滤的 `v2.timing_points`，不再用粗粒度 `[start_sec, end_sec]` 区间做二次剔除，修复《2022》中低置信段（`34.01–39.26s`）上界误吞下一段主副歌相位对齐红线（`39164.9ms @ 2031.25 BPM`）导致 `v4.chart_exports` 少 1 条红线的边界 bug。
+
 ## [1.4.10] - 2026-12-16
 
 ### Fixed (Windows 11 Smart App Control / WDAC Hotfix)

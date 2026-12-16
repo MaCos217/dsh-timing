@@ -47,12 +47,12 @@ def _make_v1(bpm: float = 174.0, conf: str = "高") -> BpmAnalysisResult:
 
 
 class TestV149Regressions(unittest.TestCase):
-    def test_version_1_4_10_and_core_deps_only_plus_wasm_ogg(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.4.10")
+    def test_version_1_4_11_and_core_deps_only_plus_wasm_ogg(self) -> None:
+        self.assertEqual(song_analyzer.__version__, "1.4.11")
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.4.10")
+        self.assertEqual(pkg["version"], "1.4.11")
         self.assertIn("@wasm-audio-decoders/ogg-vorbis", pkg.get("dependencies", {}))
         with open(os.path.join(root, "index.js"), "r", encoding="utf-8") as f:
             js = f.read()
@@ -156,12 +156,36 @@ class TestV149Regressions(unittest.TestCase):
             backend="dp_tempogram",
             notes=[],
         )
-        # 1. _build_chart_exports must filter out the 29500ms low_confidence redline
+        # 1. _build_chart_exports trusts v2.timing_points 1:1 and must NOT swallow a phase-aligned redline
+        #    at 39164.9ms when the preceding low_confidence segment ends at 39.26s!
         v1 = _make_v1(126.37, conf="低")
-        exports = _build_chart_exports(v1, base_v2, meter_num=4)
-        self.assertNotIn("29500,", exports.osu_timing_points)
+        v2_boundary = VariableTempoResult(
+            is_variable=True,
+            tempo_mode="高速混合变速 (High-BPM Hybrid)",
+            bpm_min=160.0,
+            bpm_max=2031.25,
+            bpm_median=2031.25,
+            segments=[
+                TempoSegment(0.0, 34.01, 160.0, 160.0, 160.0, 100.0, "constant", 91, 4.0, low_confidence=False),
+                TempoSegment(34.01, 39.26, 190.0, 190.0, 190.0, 34010.0, "constant", 16, 668.0, low_confidence=True),
+                TempoSegment(39.26, 90.0, 2031.25, 2031.25, 2031.25, 39164.9, "high_bpm", 1718, 1.9, low_confidence=False),
+            ],
+            timing_points=[
+                TimingPoint(100.0, 160.0, 375.0, "100,375.000000,4,1,0,100,1,0"),
+                TimingPoint(39164.9, 2031.25, 29.538462, "39165,29.538462,4,1,0,100,1,0"),
+            ],
+            beat_times_sec=[],
+            beat_bpms=[],
+            viterbi_times_sec=[],
+            viterbi_bpms=[],
+            ramp_model=None,
+            backend="high_bpm_dual_band + dp_tempogram",
+            notes=[],
+        )
+        exports = _build_chart_exports(v1, v2_boundary, meter_num=4)
+        self.assertEqual(len(exports.osu_timing_points.splitlines()), 2)
         self.assertIn("100,", exports.osu_timing_points)
-        self.assertIn("39000,", exports.osu_timing_points)
+        self.assertIn("39165,", exports.osu_timing_points)
 
         # 2. fuse_high_bpm_into_v2 keeps low_confidence segment in v2.segments for timeline warning,
         #    but excludes it from default v2.timing_points!
