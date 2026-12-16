@@ -1104,8 +1104,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <option value="0.01">抽稀: ±1.0%</option>
             <option value="0.02">抽稀: ±2.0%</option>
           </select>
-          <label class="export-chk" title="勾选后将相邻的整数倍同脉冲拍层切换归并到基准拍层红线">
-            <input type="checkbox" id="chkMergePulse" onchange="updateExportBox()" />
+          <label class="export-chk" title="默认勾选：将相邻的整数倍同脉冲拍层切换归并为主线稳态红线；取消勾选可查看原始细分段">
+            <input type="checkbox" id="chkMergePulse" onchange="onMergePulseToggle()" />
             合并同脉冲拍层
           </label>
           <span class="count-pill" id="exportPointCount"></span>
@@ -1327,6 +1327,10 @@ function jumpToTime(sec) {
 }
 
 function initUI() {
+  const mergeChk = document.getElementById('chkMergePulse');
+  if (mergeChk && V2 && Array.isArray(V2.raw_segments) && V2.raw_segments.length > (V2.segments || []).length) {
+    mergeChk.checked = true;
+  }
   renderHero();
   renderDiagnostics();
   renderV4();
@@ -1657,17 +1661,51 @@ function renderV3AndQuality() {
     .map(s => `${s.label} (${fmtTime(s.start_sec)})`).join(' → ');
 }
 
+function getActiveV2Segments() {
+  if (!V2) return [];
+  const mergeChk = document.getElementById('chkMergePulse');
+  const useMerged = !mergeChk || mergeChk.checked;
+  if (!useMerged && Array.isArray(V2.raw_segments) && V2.raw_segments.length > 0) {
+    return V2.raw_segments;
+  }
+  return V2.segments || [];
+}
+
+function getActiveV2TimingPoints() {
+  if (!V2) return [];
+  const mergeChk = document.getElementById('chkMergePulse');
+  const useMerged = !mergeChk || mergeChk.checked;
+  if (!useMerged && Array.isArray(V2.raw_timing_points) && V2.raw_timing_points.length > 0) {
+    return V2.raw_timing_points;
+  }
+  return V2.timing_points || [];
+}
+
+function onMergePulseToggle() {
+  renderSegments();
+  const segCntEl = document.getElementById('navSegCount');
+  const activeSegs = getActiveV2Segments();
+  if (segCntEl && activeSegs.length) {
+    segCntEl.textContent = `(${activeSegs.length})`;
+  }
+  updateExportBox();
+}
+
 function renderSegments() {
   const tbody = document.getElementById('segBody');
-  if (!V2 || !V2.segments || V2.segments.length === 0) {
+  const activeSegs = getActiveV2Segments();
+  if (!V2 || activeSegs.length === 0) {
     tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--muted);">恒速单段 · ${V1.recommended_bpm} BPM (offset ${V1.offset_ms.toFixed(1)} ms)</td></tr>`;
     document.getElementById('v2SegMeta').textContent = '恒速网格';
     return;
   }
   const rInfo = V2.ramp_model ? ` · ${V2.ramp_model.rate_desc} (R²=${V2.ramp_model.r2})` : '';
-  document.getElementById('v2SegMeta').textContent = `引擎 ${V2.backend}${rInfo}`;
+  const hasRaw = Array.isArray(V2.raw_segments) && V2.raw_segments.length > (V2.segments || []).length;
+  const mergeChk = document.getElementById('chkMergePulse');
+  const modeTag = hasRaw ? (mergeChk && mergeChk.checked ? ` · 已合并主线 (${activeSegs.length}/${V2.raw_segments.length}段)` : ` · 原始细分 (${activeSegs.length}段)`) : '';
+  document.getElementById('v2SegMeta').textContent = `引擎 ${V2.backend}${rInfo}${modeTag}`;
   tbody.innerHTML = '';
-  V2.segments.forEach(s => {
+  activeSegs.forEach(s => {
     const tr = document.createElement('tr');
     let badge;
     if (s.segment_type === 'break') {
@@ -1738,14 +1776,16 @@ function setExportTab(tab) {
 }
 
 function buildDynamicPoints() {
-  if (useV2Mode && V2 && V2.timing_points.length > 0) {
+  const activeTps = getActiveV2TimingPoints();
+  if (useV2Mode && V2 && activeTps.length > 0) {
     const mergeChk = document.getElementById('chkMergePulse');
     const mergePulse = Boolean(mergeChk && mergeChk.checked);
-    const segs = V2.segments || [];
+    const hasPreMerged = Array.isArray(V2.raw_segments) && V2.raw_segments.length > (V2.segments || []).length;
+    const segs = getActiveV2Segments();
     const pts = [];
-    for (let i = 0; i < V2.timing_points.length; i++) {
-      const tp = V2.timing_points[i];
-      if (mergePulse && pts.length > 0 && segs.length > 0) {
+    for (let i = 0; i < activeTps.length; i++) {
+      const tp = activeTps[i];
+      if (mergePulse && !hasPreMerged && pts.length > 0 && segs.length > 0) {
         const tSec = tp.time_ms / 1000.0;
         const matchedSeg = segs.find(s => tSec >= s.start_sec - 0.15 && tSec <= s.end_sec + 0.05);
         if (matchedSeg && matchedSeg.same_pulse_as_prev) {
@@ -1757,7 +1797,7 @@ function buildDynamicPoints() {
         bpm: tp.bpm,
       });
     }
-    return pts.length ? pts : [{ t_ms: Math.max(0, V2.timing_points[0].time_ms + v2ShiftMs), bpm: V2.timing_points[0].bpm }];
+    return pts.length ? pts : [{ t_ms: Math.max(0, activeTps[0].time_ms + v2ShiftMs), bpm: activeTps[0].bpm }];
   }
   return [{ t_ms: Math.max(0, activeOffsetMs), bpm: activeBpm }];
 }

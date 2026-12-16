@@ -2,6 +2,19 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.4.7] - 2026-12-16
+
+### Added & Fixed
+- **彻底修好 `.ogg` 解码与 Windows 中文路径探测（`song_analyzer/audio_io.py`、`requirements.txt`）**：
+  - 修复 `_probe_with_miniaudio()` 在 Windows 非 ASCII / 中文路径下的兼容问题（失败时自动通过 Python `open(path, "rb")` 读取字节探测）；
+  - 新增 `soundfile`（`libsndfile`，原生免 ffmpeg 支持 Vorbis-OGG 与 Opus-in-OGG）作为 `miniaudio` 与 `ffmpeg` 之间的第二级回退解码器，并将 `soundfile>=0.12.1` 加入 `requirements.txt`。
+- **高速混合曲默认同脉冲合并主线与头条主读数修正（`song_analyzer/high_bpm.py`、`tempo_v2.py`、`cli.py`、`report_html.py`、`dsh_plugin/tool_wrapper.py`）**：
+  - 新增 `merge_same_pulse_segments()`，将相邻同脉冲族（`×2/÷2/×4/÷4/×8/÷8`）分段合并为连续主线稳态段，优先采用段内高频/主导脉冲层作为代表 BPM 并标注等效常规层（如 `2022 BPM (÷8 = 252.8 BPM)`）；
+  - 默认摘要、JSON 主线与默认导出红线采用合并主线，原始细分完整保留在 `v2.raw_segments` / `v2.raw_timing_points`（HTML 核验台默认勾选「合并同脉冲拍层」，支持一键取消查看原始细分）；
+  - 高速混合曲摘要头条改以 V2 主线稳态脉冲及等效常规层作为主读数，不再将低置信 V1 读数作为主推荐展示。
+- **修复高速段前 240 BPM 折叠导致加速误判为减速（`song_analyzer/high_bpm.py`）**：
+  - 在 `fuse_high_bpm_into_v2()` 中新增 `_fix_folded_ritardando_before_high_bpm()`，对紧邻 `>= 600 BPM` 高速段（间隔 `<= 2.0s`）且满足半倍频折叠特征或调制包络后半段加速的 `ritardando`，自动修正为 `accelerando` 加速过渡段。
+
 ## [1.4.6] - 2026-12-16
 
 ### Fixed

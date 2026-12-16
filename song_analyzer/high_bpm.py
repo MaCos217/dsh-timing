@@ -1320,92 +1320,176 @@ def _synthesize_segment_beats(start_sec: float, end_sec: float, offset_ms: float
     return times, bpms
 
 
-def fuse_high_bpm_into_v2(
-    base_v2: Optional[VariableTempoResult],
-    high_res: HighBpmResult,
-    duration: float,
-    override_min_bpm: float = 300.0,
-    dual_envelopes: Optional[dict] = None,
-) -> VariableTempoResult:
-    """Fuse quality-gated >= 300 BPM segments into V2, run single-pass residual re-check on p85 > 120ms bad segments,
-    enforce strict non-overlapping timeline, and tag breaks & low-confidence segments."""
-    override_segs = [
-        s for s in high_res.segments
-        if s.bpm >= override_min_bpm and _passes_high_bpm_quality_gate(s)
-    ]
-    override_segs = _enforce_non_overlapping_high_segments(override_segs)
+_POWER2_PULSE_RATIOS: tuple[float, ...] = (1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0, 2.0, 4.0, 8.0)
 
-    if not override_segs and base_v2 is None:
-        override_segs = _enforce_non_overlapping_high_segments(list(high_res.segments))
 
-    base_segs = list(base_v2.segments) if (base_v2 and base_v2.segments) else []
-    fused_segments = _carve_and_insert_overrides(base_segs, override_segs) if override_segs else _enforce_non_overlapping_v2_segments(base_segs)
+def equivalent_conventional_bpm(bpm: float) -> tuple[Optional[int], Optional[float]]:
+    """Return (divisor, equivalent_bpm) in 110-280 BPM range for ultra-high BPM (>=300), else (None, None)."""
+    if bpm < 300.0:
+        return None, None
+    for div in (2, 4, 8, 16):
+        eq = bpm / float(div)
+        if 110.0 <= eq <= 280.0:
+            return div, round(eq, 1)
+    return None, None
 
-    # Single-pass residual re-check on high-p85 (> 120 ms) non-silent V2 segments (no recursion)
-    residual_recovered: list[HighBpmSegment] = []
-    if dual_envelopes is not None:
-        for seg in list(fused_segments):
-            if seg.segment_type != "high_bpm" and seg.p85_ms > 120.0 and (seg.end_sec - seg.start_sec) >= 1.5:
-                rec = _residual_recheck_bad_segment(
-                    seg,
-                    dual_envelopes,
-                    min_bpm=max(override_min_bpm, high_res.min_bpm),
-                    max_bpm=high_res.max_bpm,
-                    snr_relaxed=4.0,
-                )
-                residual_recovered.extend(rec)
 
-        if residual_recovered:
-            residual_recovered = _enforce_non_overlapping_high_segments(residual_recovered)
-            fused_segments = _carve_and_insert_overrides(fused_segments, residual_recovered)
-            override_segs = _enforce_non_overlapping_high_segments(override_segs + residual_recovered)
+def _is_power2_pulse_family(bpm_a: float, bpm_b: float, tol: float = 0.035) -> bool:
+    if bpm_a <= 0.0 or bpm_b <= 0.0:
+        return False
+    ratio = bpm_b / bpm_a
+    return any(abs(ratio - r) / r <= tol for r in _POWER2_PULSE_RATIOS)
 
-    # Explicit tagging for short isolated breaks, low-confidence (p85 > 120ms), and same-pulse layers
-    break_count, low_conf_count = _tag_breaks_and_low_confidence(fused_segments)
-    same_pulse_count = tag_same_pulse_layers(fused_segments)
 
-    if not override_segs:
-        if base_v2 is not None:
-            notes = list(base_v2.notes) + list(high_res.notes)
-            if low_conf_count:
-                notes.append(f"低置信度提示：共 {low_conf_count} 段 p85 > 120ms（已标为不可靠/需人工复核）。")
-            return VariableTempoResult(
-                is_variable=base_v2.is_variable,
-                tempo_mode=base_v2.tempo_mode,
-                bpm_min=base_v2.bpm_min,
-                bpm_max=base_v2.bpm_max,
-                bpm_median=base_v2.bpm_median,
-                segments=fused_segments,
-                timing_points=list(base_v2.timing_points),
-                beat_times_sec=list(base_v2.beat_times_sec),
-                beat_bpms=list(base_v2.beat_bpms),
-                viterbi_times_sec=list(base_v2.viterbi_times_sec),
-                viterbi_bpms=list(base_v2.viterbi_bpms),
-                ramp_model=base_v2.ramp_model,
-                backend=f"{base_v2.backend} + high_bpm_scan",
-                notes=notes,
-            )
-        return VariableTempoResult(
-            is_variable=False,
-            tempo_mode="恒速",
-            bpm_min=0.0,
-            bpm_max=0.0,
-            bpm_median=0.0,
-            segments=[],
-            timing_points=[],
-            beat_times_sec=[],
-            beat_bpms=[],
-            viterbi_times_sec=[],
-            viterbi_bpms=[],
-            ramp_model=None,
-            backend="high_bpm_mod_fft",
-            notes=list(high_res.notes),
+def merge_same_pulse_segments(
+    segments: list[TempoSegment],
+    tol: float = 0.035,
+) -> tuple[list[TempoSegment], list[str]]:
+    """Merge adjacent reliable steady/high_bpm segments belonging to the same power-of-2 pulse family (×2/÷2/×4/÷4/×8/÷8).
+
+    Prefers the highest-frequency / dominant high-BPM pulse layer in each merged group as the representative BPM,
+    and records equivalent conventional layer notes (e.g. `2022 BPM (÷8 = 252.8)`).
+    """
+    if len(segments) <= 1:
+        return list(segments), []
+
+    merged: list[TempoSegment] = []
+    notes: list[str] = []
+
+    def _is_mergeable(s: TempoSegment) -> bool:
+        return (
+            s.segment_type in ("constant", "high_bpm")
+            and not getattr(s, "low_confidence", False)
+            and s.p85_ms <= 120.0
+            and s.mean_bpm > 0.0
         )
 
-    # Rebuild unified TimingPoints chronologically with strictly monotonic time_ms
-    base_tps = list(base_v2.timing_points) if base_v2 else []
+    i = 0
+    n = len(segments)
+    while i < n:
+        curr = segments[i]
+        if not _is_mergeable(curr):
+            merged.append(curr)
+            i += 1
+            continue
+
+        group = [curr]
+        j = i + 1
+        while j < n:
+            nxt = segments[j]
+            if not _is_mergeable(nxt):
+                break
+            # Check gap <= 2.5s and same power-of-2 pulse family with the group's anchor
+            if (nxt.start_sec - group[-1].end_sec) <= 2.5 and _is_power2_pulse_family(group[0].mean_bpm, nxt.mean_bpm, tol=tol):
+                group.append(nxt)
+                j += 1
+            else:
+                break
+
+        if len(group) == 1:
+            merged.append(curr)
+        else:
+            # Prefer highest-frequency / dominant high-BPM layer as representative BPM
+            high_candidates = [s for s in group if s.segment_type == "high_bpm" or s.mean_bpm >= 300.0]
+            pool = high_candidates if high_candidates else group
+            # Group similar BPMs inside pool and pick highest-BPM layer that has meaningful duration
+            rep_seg = max(pool, key=lambda s: (round(s.mean_bpm, -1), s.end_sec - s.start_sec))
+            rep_bpm = round(float(rep_seg.mean_bpm), 2)
+            start_sec = round(float(group[0].start_sec), 2)
+            end_sec = round(float(group[-1].end_sec), 2)
+            dur = max(0.1, end_sec - start_sec)
+            beat_count = max(1, int(round(dur * rep_bpm / 60.0)))
+            med_p85 = round(float(np.median([s.p85_ms for s in group])), 2)
+            seg_type = "high_bpm" if rep_bpm >= 300.0 else "constant"
+
+            merged.append(
+                TempoSegment(
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    start_bpm=rep_bpm,
+                    end_bpm=rep_bpm,
+                    mean_bpm=rep_bpm,
+                    offset_ms=round(float(group[0].offset_ms), 2),
+                    segment_type=seg_type,
+                    beat_count=beat_count,
+                    p85_ms=med_p85,
+                    low_confidence=False,
+                )
+            )
+            div, eq_bpm = equivalent_conventional_bpm(rep_bpm)
+            eq_txt = f"（等效 ÷{div} = {eq_bpm:g} BPM）" if (div and eq_bpm) else ""
+            notes.append(
+                f"同脉冲主线合并：{start_sec:.1f}s–{end_sec:.1f}s（{len(group)} 段同族拍层归并为 {rep_bpm:g} BPM{eq_txt}）。"
+            )
+        i = j
+
+    return merged, notes
+
+
+def _fix_folded_ritardando_before_high_bpm(
+    segments: list[TempoSegment],
+    dual_envelopes: Optional[dict] = None,
+) -> list[str]:
+    """Fix false V2 `ritardando` caused by 240 BPM ceiling half-octave folding right before a >= 600 BPM segment."""
+    notes: list[str] = []
+    if len(segments) < 2:
+        return notes
+
+    mid_mod = dual_envelopes.get("mid_mod") if dual_envelopes else None
+    env_sr = float(dual_envelopes.get("env_sr", 0.0)) if dual_envelopes else 0.0
+
+    for i, curr in enumerate(segments):
+        if curr.segment_type != "ritardando":
+            continue
+        # Find next non-break segment within 2.0s gap
+        nxt = None
+        for k in range(i + 1, len(segments)):
+            cand = segments[k]
+            if cand.segment_type == "break":
+                continue
+            if (cand.start_sec - curr.end_sec) <= 2.0:
+                nxt = cand
+            break
+        if nxt is None or nxt.segment_type != "high_bpm" or nxt.mean_bpm < 600.0:
+            continue
+
+        # Evidence 1: Half-octave folding signature (e.g., 200 -> 125 where 125 * 2 = 250 > 200)
+        folded_sig = (curr.end_bpm * 2.0) > curr.start_bpm
+
+        # Evidence 2: High-BPM modulation envelope shows second half faster than first half in 200-1500 BPM
+        env_accel = False
+        if not folded_sig and mid_mod is not None and env_sr > 0.0 and (curr.end_sec - curr.start_sec) >= 2.0:
+            s0 = max(0, int(round(curr.start_sec * env_sr)))
+            s1 = min(len(mid_mod), int(round(curr.end_sec * env_sr)))
+            sm = (s0 + s1) // 2
+            if (sm - s0) >= 64 and (s1 - sm) >= 64:
+                b1, snr1, ok1 = _estimate_window_bpm(mid_mod[s0:sm], env_sr, 200.0, 1500.0)
+                b2, snr2, ok2 = _estimate_window_bpm(mid_mod[sm:s1], env_sr, 200.0, 1500.0)
+                if ok1 and ok2 and snr1 >= 4.0 and snr2 >= 4.0 and b2 > b1 * 1.05:
+                    env_accel = True
+
+        if folded_sig or env_accel:
+            old_start = round(float(curr.start_bpm), 1)
+            new_end = round(float(nxt.mean_bpm), 1)
+            curr.segment_type = "accelerando"
+            curr.start_bpm = old_start
+            curr.end_bpm = new_end
+            curr.mean_bpm = round(0.5 * (old_start + new_end), 2)
+            notes.append(
+                f"折叠加速修正：{curr.start_sec:.1f}s–{curr.end_sec:.1f}s 原标为 ritardando（240 BPM 上限半倍频折叠），"
+                f"已修正为 accelerando 加速过渡段（~{old_start:g} → {new_end:g} BPM）。"
+            )
+
+    return notes
+
+
+def _build_timing_points_from_segments(
+    segments: list[TempoSegment],
+    base_tps: list[TimingPoint],
+    override_min_bpm: float = 300.0,
+) -> list[TimingPoint]:
     fused_tps: list[TimingPoint] = []
-    for seg in fused_segments:
+    for seg in segments:
         if seg.segment_type == "high_bpm":
             bl = 60000.0 / max(1.0, seg.mean_bpm)
             fused_tps.append(
@@ -1451,6 +1535,111 @@ def fuse_high_bpm_into_v2(
                 dedup_tps[-1] = tp
             continue
         dedup_tps.append(tp)
+    return dedup_tps
+
+
+def fuse_high_bpm_into_v2(
+    base_v2: Optional[VariableTempoResult],
+    high_res: HighBpmResult,
+    duration: float,
+    override_min_bpm: float = 300.0,
+    dual_envelopes: Optional[dict] = None,
+) -> VariableTempoResult:
+    """Fuse quality-gated >= 300 BPM segments into V2, run single-pass residual re-check on p85 > 120ms bad segments,
+    enforce strict non-overlapping timeline, and tag breaks & low-confidence segments."""
+    override_segs = [
+        s for s in high_res.segments
+        if s.bpm >= override_min_bpm and _passes_high_bpm_quality_gate(s)
+    ]
+    override_segs = _enforce_non_overlapping_high_segments(override_segs)
+
+    if not override_segs and base_v2 is None:
+        override_segs = _enforce_non_overlapping_high_segments(list(high_res.segments))
+
+    base_segs = list(base_v2.segments) if (base_v2 and base_v2.segments) else []
+    fused_segments = _carve_and_insert_overrides(base_segs, override_segs) if override_segs else _enforce_non_overlapping_v2_segments(base_segs)
+
+    # Single-pass residual re-check on high-p85 (> 120 ms) non-silent V2 segments (no recursion)
+    residual_recovered: list[HighBpmSegment] = []
+    if dual_envelopes is not None:
+        for seg in list(fused_segments):
+            if seg.segment_type != "high_bpm" and seg.p85_ms > 120.0 and (seg.end_sec - seg.start_sec) >= 1.5:
+                rec = _residual_recheck_bad_segment(
+                    seg,
+                    dual_envelopes,
+                    min_bpm=max(override_min_bpm, high_res.min_bpm),
+                    max_bpm=high_res.max_bpm,
+                    snr_relaxed=4.0,
+                )
+                residual_recovered.extend(rec)
+
+        if residual_recovered:
+            residual_recovered = _enforce_non_overlapping_high_segments(residual_recovered)
+            fused_segments = _carve_and_insert_overrides(fused_segments, residual_recovered)
+            override_segs = _enforce_non_overlapping_high_segments(override_segs + residual_recovered)
+
+    # Explicit tagging for short isolated breaks, low-confidence (p85 > 120ms), folded ritardando fix, and same-pulse layers
+    break_count, low_conf_count = _tag_breaks_and_low_confidence(fused_segments)
+    folded_rit_notes = _fix_folded_ritardando_before_high_bpm(fused_segments, dual_envelopes=dual_envelopes)
+    same_pulse_count = tag_same_pulse_layers(fused_segments)
+
+    if not override_segs:
+        if base_v2 is not None:
+            notes = list(base_v2.notes) + list(high_res.notes)
+            if low_conf_count:
+                notes.append(f"低置信度提示：共 {low_conf_count} 段 p85 > 120ms（已标为不可靠/需人工复核）。")
+            return VariableTempoResult(
+                is_variable=base_v2.is_variable,
+                tempo_mode=base_v2.tempo_mode,
+                bpm_min=base_v2.bpm_min,
+                bpm_max=base_v2.bpm_max,
+                bpm_median=base_v2.bpm_median,
+                segments=fused_segments,
+                timing_points=list(base_v2.timing_points),
+                beat_times_sec=list(base_v2.beat_times_sec),
+                beat_bpms=list(base_v2.beat_bpms),
+                viterbi_times_sec=list(base_v2.viterbi_times_sec),
+                viterbi_bpms=list(base_v2.viterbi_bpms),
+                ramp_model=base_v2.ramp_model,
+                backend=f"{base_v2.backend} + high_bpm_scan",
+                notes=notes,
+            )
+        return VariableTempoResult(
+            is_variable=False,
+            tempo_mode="恒速",
+            bpm_min=0.0,
+            bpm_max=0.0,
+            bpm_median=0.0,
+            segments=[],
+            timing_points=[],
+            beat_times_sec=[],
+            beat_bpms=[],
+            viterbi_times_sec=[],
+            viterbi_bpms=[],
+            ramp_model=None,
+            backend="high_bpm_mod_fft",
+            notes=list(high_res.notes),
+        )
+
+    # Rebuild unified TimingPoints chronologically with strictly monotonic time_ms (raw fine-grained)
+    base_tps = list(base_v2.timing_points) if base_v2 else []
+    raw_segments = list(fused_segments)
+    raw_tps = _build_timing_points_from_segments(raw_segments, base_tps, override_min_bpm=override_min_bpm)
+
+    # Default mainline output: merge adjacent same-pulse-family (×2/÷2/×4/÷4/×8/÷8) segments into clean mainline
+    merged_segments, merge_notes = merge_same_pulse_segments(raw_segments)
+    if len(merged_segments) < len(raw_segments):
+        tag_same_pulse_layers(merged_segments)
+        mainline_segments = merged_segments
+        mainline_tps = _build_timing_points_from_segments(mainline_segments, base_tps, override_min_bpm=override_min_bpm)
+    else:
+        mainline_segments = raw_segments
+        mainline_tps = raw_tps
+        raw_segments = []
+        raw_tps = []
+
+    dedup_tps = mainline_tps
+    fused_segments = mainline_segments
 
     # Rebuild continuous curve (viterbi_times_sec / viterbi_bpms)
     v_times: list[float] = []
@@ -1516,6 +1705,13 @@ def fuse_high_bpm_into_v2(
 
     notes: list[str] = []
     notes.extend(high_res.notes)
+    notes.extend(folded_rit_notes)
+    if raw_segments:
+        notes.append(
+            f"同脉冲合并主线：已将 {len(raw_segments)} 段原始细分收敛为 {len(fused_segments)} 段主线分段 / {len(dedup_tps)} 条红线"
+            "（原始细分已保留在 `raw_segments`，HTML 核验台默认勾选合并，可一键取消查看全部细分）。"
+        )
+        notes.extend(merge_notes)
     if residual_recovered:
         rec_desc = " · ".join(
             f"{r.start_sec:.1f}s–{r.end_sec:.1f}s ({r.bpm:g} BPM, {r.band}, p85 {r.p85_ms:.1f}ms)"
@@ -1551,4 +1747,6 @@ def fuse_high_bpm_into_v2(
         ramp_model=None,
         backend="high_bpm_dual_band + dp_tempogram" if base_v2 else "high_bpm_dual_band",
         notes=notes,
+        raw_segments=raw_segments,
+        raw_timing_points=raw_tps,
     )

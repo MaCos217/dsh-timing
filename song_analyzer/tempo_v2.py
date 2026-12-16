@@ -7,7 +7,7 @@ while keeping an optional `beat_this` hook for neural beat tracking when install
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from typing import Optional
 import numpy as np
 from scipy.stats import theilslopes
@@ -117,9 +117,11 @@ class VariableTempoResult:
     ramp_model: Optional[RampModelFit]
     backend: str
     notes: list[str]
+    raw_segments: list[TempoSegment] = field(default_factory=list)
+    raw_timing_points: list[TimingPoint] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "is_variable": self.is_variable,
             "tempo_mode": self.tempo_mode,
             "bpm_min": self.bpm_min,
@@ -135,6 +137,11 @@ class VariableTempoResult:
             "backend": self.backend,
             "notes": self.notes,
         }
+        if self.raw_segments:
+            d["raw_segments"] = [s.to_dict() for s in self.raw_segments]
+        if self.raw_timing_points:
+            d["raw_timing_points"] = [tp.to_dict() for tp in self.raw_timing_points]
+        return d
 
 
 def _compute_local_tempogram(

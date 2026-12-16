@@ -13,6 +13,7 @@ from .bpm_v1 import analyze_bpm_v1, BpmAnalysisResult
 from .high_bpm import (
     analyze_high_bpm,
     compute_dual_band_envelopes,
+    equivalent_conventional_bpm,
     fuse_high_bpm_into_v2,
     probe_midband_modulation,
     HighBpmResult,
@@ -132,6 +133,23 @@ def _reconcile_steady_octave_v2(
     return True
 
 
+def _dominant_mainline_pulse(v2: Optional[VariableTempoResult]) -> tuple[Optional[float], Optional[int], Optional[float]]:
+    """Return (dominant_bpm, equiv_div, equiv_bpm) for high-BPM hybrid V2 results."""
+    if not (v2 and v2.is_variable and v2.segments):
+        return None, None, None
+    reliable_hi = [
+        s for s in v2.segments
+        if (s.segment_type == "high_bpm" or s.mean_bpm >= 300.0)
+        and not getattr(s, "low_confidence", False)
+    ]
+    if not reliable_hi:
+        return None, None, None
+    dom_seg = max(reliable_hi, key=lambda s: (s.end_sec - s.start_sec, s.mean_bpm))
+    dom_bpm = round(float(dom_seg.mean_bpm), 2)
+    div, eq_bpm = equivalent_conventional_bpm(dom_bpm)
+    return dom_bpm, div, eq_bpm
+
+
 def format_markdown_summary(
     v1: BpmAnalysisResult,
     v2: Optional[VariableTempoResult] = None,
@@ -169,11 +187,24 @@ def format_markdown_summary(
             )
             lines.append("")
 
+    dom_bpm, dom_div, dom_eq = _dominant_mainline_pulse(v2)
     if v2 and v2.is_variable:
-        lines.append(
-            f"检测到 **{v2.tempo_mode}**，速度区间 **{v2.bpm_min:g}–{v2.bpm_max:g} BPM**（中位数 {v2.bpm_median:g} BPM），"
-            f"共追踪 **{len(v2.beat_times_sec)}** 个拍点，生成 **{len(v2.timing_points)}** 条红线。"
-        )
+        if dom_bpm is not None:
+            eq_part = f"（等效 ÷{dom_div} = **{dom_eq:g} BPM**）" if (dom_div and dom_eq) else ""
+            raw_part = (
+                f"（原始 {len(v2.raw_segments)} 段同脉冲已合并为主线 {len(v2.segments)} 段）"
+                if getattr(v2, "raw_segments", None)
+                else f"（主线 {len(v2.segments)} 段）"
+            )
+            lines.append(
+                f"主线稳态脉冲 **~{dom_bpm:g} BPM**{eq_part} · **{v2.tempo_mode}**，速度区间 **{v2.bpm_min:g}–{v2.bpm_max:g} BPM**，"
+                f"生成 **{len(v2.timing_points)}** 条主线红线{raw_part}。"
+            )
+        else:
+            lines.append(
+                f"检测到 **{v2.tempo_mode}**，速度区间 **{v2.bpm_min:g}–{v2.bpm_max:g} BPM**（中位数 {v2.bpm_median:g} BPM），"
+                f"共追踪 **{len(v2.beat_times_sec)}** 个拍点，生成 **{len(v2.timing_points)}** 条红线。"
+            )
     else:
         lines.append(
             f"**{v1.recommended_bpm:g} BPM**，offset **{v1.offset_ms:.1f} ms**，首个显著起音在 **{v1.first_sound_ms:.1f} ms** 处。"
@@ -192,7 +223,13 @@ def format_markdown_summary(
     lines.append("")
     lines.append("```text")
     if v2 and v2.is_variable:
-        lines.append(f"模式: {v2.tempo_mode} · 区间 {v2.bpm_min:g}–{v2.bpm_max:g} BPM · 拍点数 {len(v2.beat_times_sec)} · 红线 {len(v2.timing_points)} 条")
+        if dom_bpm is not None:
+            eq_txt = f" (÷{dom_div}={dom_eq:g})" if (dom_div and dom_eq) else ""
+            lines.append(
+                f"主线脉冲: ~{dom_bpm:g} BPM{eq_txt} · 模式: {v2.tempo_mode} · 区间 {v2.bpm_min:g}–{v2.bpm_max:g} BPM · 主线红线 {len(v2.timing_points)} 条"
+            )
+        else:
+            lines.append(f"模式: {v2.tempo_mode} · 区间 {v2.bpm_min:g}–{v2.bpm_max:g} BPM · 拍点数 {len(v2.beat_times_sec)} · 红线 {len(v2.timing_points)} 条")
     else:
         lines.append(f"{v1.recommended_bpm:g} BPM · offset {v1.offset_ms:.1f} ms · 第一个音 {v1.first_sound_ms:.1f} ms · p85 {v1.p85_ms:.1f} ms")
         lines.append(f"osu! TimingPoint: {v4.chart_exports.osu_timing_points if v4 else v1.osu_timing_point}")

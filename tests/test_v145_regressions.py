@@ -88,12 +88,11 @@ def _make_v2(is_variable: bool, segments: list[TempoSegment], bpm_median: float 
 
 
 class TestV145Regressions(unittest.TestCase):
-    def test_version_1_4_6(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.4.6")
+    def test_version_sync_v145_plus(self) -> None:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.4.6")
+        self.assertEqual(song_analyzer.__version__, pkg["version"])
 
     def test_min_local_global_noise_floor_preserves_mid_high_bpm_snr(self) -> None:
         # Synthesize a 2s modulation envelope with a 1024 BPM (17.067 Hz) pulse train

@@ -11,7 +11,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from song_analyzer.cli import run_analysis_ex, run_high_bpm_analysis, format_markdown_summary
+from song_analyzer.cli import (
+    _dominant_mainline_pulse,
+    format_markdown_summary,
+    run_analysis_ex,
+    run_high_bpm_analysis,
+)
 
 
 def _build_metrics(
@@ -38,6 +43,7 @@ def _build_metrics(
         "p85_ms": v1.p85_ms,
     }
     if v2 and v2.is_variable:
+        dom_bpm, dom_div, dom_eq = _dominant_mainline_pulse(v2)
         metrics.update(
             {
                 "bpm_min": v2.bpm_min,
@@ -45,6 +51,11 @@ def _build_metrics(
                 "bpm_median": v2.bpm_median,
                 "tracked_beats": len(v2.beat_times_sec),
                 "timing_point_count": len(v2.timing_points),
+                "segment_count": len(v2.segments),
+                "raw_segment_count": len(v2.raw_segments) if getattr(v2, "raw_segments", None) else len(v2.segments),
+                "dominant_mainline_bpm": dom_bpm,
+                "equivalent_conventional_bpm": dom_eq,
+                "equivalent_divisor": dom_div,
                 "ramp_r2": v2.ramp_model.r2 if v2.ramp_model else None,
             }
         )
