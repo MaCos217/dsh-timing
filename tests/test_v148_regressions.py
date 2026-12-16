@@ -82,15 +82,11 @@ def _make_v4(extratone_sections: list[ExtratoneSection]) -> RhythmGameResult:
 
 
 class TestV148Regressions(unittest.TestCase):
-    def test_version_1_4_8_and_index_js_soundfile_check(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.4.8")
+    def test_version_sync_v148_plus(self) -> None:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.4.8")
-        with open(os.path.join(root, "index.js"), "r", encoding="utf-8") as f:
-            js = f.read()
-        self.assertIn("import numpy, scipy, miniaudio, soundfile", js)
+        self.assertEqual(song_analyzer.__version__, pkg["version"])
 
     def test_175_bpm_steady_with_2100_bpm_x12_roll_does_not_escalate(self) -> None:
         # Until Debut! case: 175 BPM steady V1 + steady base V2 + short ~2100 BPM (175 * 12) roll

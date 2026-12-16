@@ -130,6 +130,83 @@ def _probe_with_miniaudio(path: str) -> AudioInfo:
     )
 
 
+def _probe_with_av(path: str) -> AudioInfo:
+    """Lazy-imported PyAV fallback probe (handles non-standard OGG/Opus/M4A/AAC without system ffmpeg)."""
+    import av  # Lazy import: zero overhead when miniaudio succeeds
+
+    with av.open(path) as container:
+        if not container.streams.audio:
+            raise ValueError(f"文件中未检测到音频轨道: {path}")
+        stream = container.streams.audio[0]
+        codec_ctx = stream.codec_context
+        sr = int(getattr(stream, "rate", None) or getattr(codec_ctx, "sample_rate", None) or 44100)
+        channels = int(getattr(stream, "channels", None) or getattr(codec_ctx, "channels", None) or 2)
+
+        duration = 0.0
+        if container.duration is not None and getattr(av, "time_base", None):
+            duration = float(container.duration) / float(av.time_base)
+        elif stream.duration is not None and stream.time_base is not None:
+            duration = float(stream.duration * stream.time_base)
+
+        codec = str(getattr(codec_ctx, "name", None) or os.path.splitext(path)[1].lstrip(".") or "unknown").lower()
+        fmt_name = str(getattr(getattr(container, "format", None), "name", "") or "").lower()
+        ext = os.path.splitext(path)[1].lstrip(".").lower()
+        container_name = ext or (fmt_name.split(",")[0] if fmt_name else "unknown")
+
+        raw_br = getattr(stream, "bit_rate", None) or getattr(container, "bit_rate", None)
+        if raw_br:
+            bitrate_kbps = round(float(raw_br) / 1000.0, 1)
+        elif duration > 0:
+            bitrate_kbps = round((os.path.getsize(path) * 8.0) / (duration * 1000.0), 1)
+        else:
+            bitrate_kbps = None
+
+        is_lossy = codec in LOSSY_CODECS
+        warning = ENCODER_DELAY_HINTS_MS.get(codec) if is_lossy else None
+
+        return AudioInfo(
+            path=os.path.abspath(path),
+            filename=os.path.basename(path),
+            sample_rate=sr,
+            channels=channels,
+            duration=duration,
+            codec=codec,
+            container=container_name,
+            bitrate_kbps=bitrate_kbps,
+            is_lossy=is_lossy,
+            encoder_delay_warning=warning,
+        )
+
+
+def _decode_with_av(path: str, target_sr: int) -> np.ndarray:
+    """Lazy-imported PyAV fallback decoder -> mono float64 waveform at target_sr."""
+    import av  # Lazy import: zero overhead when miniaudio succeeds
+
+    chunks: list[np.ndarray] = []
+    with av.open(path) as container:
+        if not container.streams.audio:
+            raise ValueError(f"文件中未检测到音频轨道: {path}")
+        stream = container.streams.audio[0]
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=int(target_sr))
+
+        def _collect(resampled: object) -> None:
+            if resampled is None:
+                return
+            frames = resampled if isinstance(resampled, (list, tuple)) else [resampled]
+            for rf in frames:
+                arr = np.asarray(rf.to_ndarray(), dtype=np.float32).reshape(-1)
+                if arr.size > 0:
+                    chunks.append(arr)
+
+        for frame in container.decode(stream):
+            _collect(resampler.resample(frame))
+        _collect(resampler.resample(None))
+
+    if not chunks:
+        return np.zeros(0, dtype=np.float64)
+    return np.concatenate(chunks).astype(np.float64)
+
+
 def _probe_with_soundfile(path: str) -> AudioInfo:
     if sf is None:
         raise RuntimeError("soundfile 未安装")
@@ -243,7 +320,7 @@ def _probe_with_ffprobe(path: str, miniaudio_err: Optional[Exception] = None) ->
 
 
 def probe_audio(path: str) -> AudioInfo:
-    """Inspect audio container/codec metadata: miniaudio -> soundfile -> ffprobe/ffmpeg."""
+    """Inspect audio container/codec metadata: miniaudio -> av (PyAV) -> soundfile -> ffprobe/ffmpeg."""
     if not os.path.isfile(path):
         raise FileNotFoundError(f"音频文件不存在: {path}")
 
@@ -253,6 +330,11 @@ def probe_audio(path: str) -> AudioInfo:
             return _probe_with_miniaudio(path)
         except Exception as exc:
             last_err = exc
+
+    try:
+        return _probe_with_av(path)
+    except Exception as exc:
+        last_err = exc
 
     if sf is not None:
         try:
@@ -327,7 +409,7 @@ def _decode_with_ffmpeg(path: str, target_sr: int, miniaudio_err: Optional[Excep
 
 
 def load_audio(path: str, target_sr: int = 22050) -> tuple[np.ndarray, int, AudioInfo]:
-    """Decode audio into mono float64 waveform in [-1, 1]: miniaudio -> soundfile -> ffmpeg."""
+    """Decode audio into mono float64 waveform in [-1, 1]: miniaudio -> av (PyAV) -> soundfile -> ffmpeg."""
     info = probe_audio(path)
 
     last_err: Optional[Exception] = None
@@ -335,6 +417,12 @@ def load_audio(path: str, target_sr: int = 22050) -> tuple[np.ndarray, int, Audi
     if miniaudio is not None:
         try:
             audio = _decode_with_miniaudio(path, target_sr)
+        except Exception as exc:
+            last_err = exc
+
+    if audio is None:
+        try:
+            audio = _decode_with_av(path, target_sr)
         except Exception as exc:
             last_err = exc
 

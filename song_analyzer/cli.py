@@ -347,11 +347,24 @@ def _build_json_payload(
     probe_mid_top_bpm: Optional[float] = None,
 ) -> dict:
     primary_source = "v2" if (v2 and v2.is_variable) else "v1"
+    dom_bpm, _, _ = _dominant_mainline_pulse(v2)
+    if primary_source == "v1":
+        headline_bpm = round(float(v1.recommended_bpm), 2)
+        headline_source = "v1"
+    elif dom_bpm is not None:
+        headline_bpm = round(float(dom_bpm), 2)
+        headline_source = "v2_mainline_pulse"
+    else:
+        headline_bpm = round(float(v2.bpm_median), 2) if v2 else round(float(v1.recommended_bpm), 2)
+        headline_source = "v2_median" if v2 else "v1"
+
     v1_dict = v1.to_dict()
     if primary_source == "v2":
         v1_dict["reference_note"] = "v1 仅作为 60–240 BPM 单速常规参考基准；本曲为变速/超高速曲，请以 v2 分段与红线为准。"
     payload = {
         "primary_source": primary_source,
+        "headline_bpm": headline_bpm,
+        "headline_source": headline_source,
         "auto_routed_to_high_bpm": bool(auto_routed_to_high_bpm),
         "probe_mid_top_bpm": probe_mid_top_bpm,
         "v1": v1_dict,

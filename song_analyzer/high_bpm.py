@@ -1477,7 +1477,7 @@ def _fix_folded_ritardando_before_high_bpm(
             curr.mean_bpm = round(0.5 * (old_start + new_end), 2)
             notes.append(
                 f"折叠加速修正：{curr.start_sec:.1f}s–{curr.end_sec:.1f}s 原标为 ritardando（240 BPM 上限半倍频折叠），"
-                f"已修正为 accelerando 加速过渡段（~{old_start:g} → {new_end:g} BPM）。"
+                f"已修正为 accelerando（~{old_start:g} → {new_end:g} BPM；粗测加速过渡段，具体档位建议人工核对）。"
             )
 
     return notes
@@ -1487,9 +1487,17 @@ def _build_timing_points_from_segments(
     segments: list[TempoSegment],
     base_tps: list[TimingPoint],
     override_min_bpm: float = 300.0,
+    include_low_confidence: bool = False,
 ) -> list[TimingPoint]:
+    def _is_low_conf(seg: TempoSegment) -> bool:
+        return bool(getattr(seg, "low_confidence", False)) or (seg.segment_type != "break" and seg.p85_ms > 120.0)
+
+    source_segs = segments if include_low_confidence else [s for s in segments if not _is_low_conf(s)]
+    if not source_segs:
+        source_segs = list(segments)
+
     fused_tps: list[TimingPoint] = []
-    for seg in segments:
+    for seg in source_segs:
         if seg.segment_type == "high_bpm":
             bl = 60000.0 / max(1.0, seg.mean_bpm)
             fused_tps.append(
@@ -1621,22 +1629,30 @@ def fuse_high_bpm_into_v2(
             notes=list(high_res.notes),
         )
 
-    # Rebuild unified TimingPoints chronologically with strictly monotonic time_ms (raw fine-grained)
+    # Rebuild unified TimingPoints chronologically with strictly monotonic time_ms
+    # Default mainline_tps filters out low_confidence=True segments; raw_tps keeps all for optional HTML inspection.
     base_tps = list(base_v2.timing_points) if base_v2 else []
     raw_segments = list(fused_segments)
-    raw_tps = _build_timing_points_from_segments(raw_segments, base_tps, override_min_bpm=override_min_bpm)
+    raw_tps = _build_timing_points_from_segments(
+        raw_segments, base_tps, override_min_bpm=override_min_bpm, include_low_confidence=True
+    )
 
     # Default mainline output: merge adjacent same-pulse-family (×2/÷2/×4/÷4/×8/÷8) segments into clean mainline
     merged_segments, merge_notes = merge_same_pulse_segments(raw_segments)
     if len(merged_segments) < len(raw_segments):
         tag_same_pulse_layers(merged_segments)
         mainline_segments = merged_segments
-        mainline_tps = _build_timing_points_from_segments(mainline_segments, base_tps, override_min_bpm=override_min_bpm)
+        mainline_tps = _build_timing_points_from_segments(
+            mainline_segments, base_tps, override_min_bpm=override_min_bpm, include_low_confidence=False
+        )
     else:
         mainline_segments = raw_segments
-        mainline_tps = raw_tps
+        mainline_tps = _build_timing_points_from_segments(
+            mainline_segments, base_tps, override_min_bpm=override_min_bpm, include_low_confidence=False
+        )
         raw_segments = []
-        raw_tps = []
+        if len(mainline_tps) == len(raw_tps):
+            raw_tps = []
 
     dedup_tps = mainline_tps
     fused_segments = mainline_segments
@@ -1728,7 +1744,9 @@ def fuse_high_bpm_into_v2(
     if same_pulse_count:
         notes.append(f"同脉冲拍层标注：识别出 {same_pulse_count} 处相邻整倍拍层切换（如 `同脉冲 ×4` / `同脉冲 ÷8`），可在 HTML 导出区按需勾选「合并同脉冲拍层」。")
     if low_conf_count:
-        notes.append(f"低置信度标注：共 {low_conf_count} 段 `p85 > 120ms`（已标为 `不可靠(需人工)`，可能为 Glitch/无拍过渡段）。")
+        notes.append(
+            f"低置信度标注：共 {low_conf_count} 段 `p85 > 120ms`（保留在分段表与时间轴作人工复核警示，默认导出红线已自动剔除）。"
+        )
     if base_v2:
         notes.extend(base_v2.notes)
 

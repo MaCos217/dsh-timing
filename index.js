@@ -18,7 +18,7 @@ const VENV_PYTHON = process.platform === 'win32'
   ? path.join(VENV_DIR, 'Scripts', 'python.exe')
   : path.join(VENV_DIR, 'bin', 'python')
 
-const DEPS_CHECK_CODE = 'import numpy, scipy, miniaudio, soundfile'
+const DEPS_CHECK_CODE = 'import numpy, scipy, miniaudio, av'
 const PY3_INFO_CODE = 'import os, sys; assert sys.version_info >= (3, 9); print(os.path.realpath(sys.executable))'
 const CHECK_TIMEOUT_MS = 15_000
 const VENV_CREATE_TIMEOUT_MS = 300_000

@@ -2,6 +2,19 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.4.9] - 2026-12-16
+
+### Added & Fixed
+- **升级 PyAV (`av`) 通用音频回退解码器（`song_analyzer/audio_io.py`、`requirements.txt`、`index.js`）**：
+  - 接入延迟导入的 `av`（PyAV）作为 `miniaudio` 之后的强力回退解码与探测引擎（链路：`miniaudio → av (PyAV) → soundfile(可选) → ffmpeg`），免装系统 `ffmpeg` 即可解通非标 `.ogg` / `.opus` / `.m4a` / `.aac`；
+  - `requirements.txt` 升级为 `av>=12.0.0`，`index.js` 同步将 `DEPS_CHECK_CODE` 更新为 `import numpy, scipy, miniaudio, av`，老环境升级自动补装 `av`。
+- **默认谱面导出自动剔除低置信垃圾红线（`song_analyzer/high_bpm.py`、`rhythm_v4.py`、`report_html.py`）**：
+  - `low_confidence=True`（`p85 > 120ms`）的不可靠段继续保留在 `v2.segments` 与 HTML 时间轴作人工复核警示，但默认导出的 `v2.timing_points` 与 `v4.chart_exports` 自动过滤这些段；
+  - HTML 核验台新增默认关闭的「包含低置信段」复选框，按需可一键开启导出。
+- **顶层 JSON 新增 `headline_bpm` / `headline_source` 及折叠加速段人工核对提示（`song_analyzer/cli.py`、`high_bpm.py`）**：
+  - `_build_json_payload()` 顶层输出 `headline_bpm` 与 `headline_source`（恒速取 `v1.recommended_bpm`，高速混合曲取 V2 主线稳态脉冲层 BPM），避免外部调用误取低置信 `v1` 读数；
+  - 240 BPM 折叠修正的 `accelerando` 备注明确标注「粗测加速过渡段，具体档位建议人工核对」。
+
 ## [1.4.8] - 2026-12-16
 
 ### Fixed

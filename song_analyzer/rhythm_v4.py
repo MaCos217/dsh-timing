@@ -393,9 +393,22 @@ def _build_chart_exports(
     meter_num: int,
 ) -> ChartExports:
     """Export timing data for osu!, Phigros/RPE, Malody (.mc), and StepMania/Etterna (.sm)."""
-    # Build unified list of (time_ms, bpm)
+    # Build unified list of (time_ms, bpm), auto-filtering low_confidence segments from default chart exports
     if v2 and v2.is_variable and len(v2.timing_points) > 0:
-        points = [(tp.time_ms, tp.bpm) for tp in v2.timing_points]
+        low_conf_spans = [
+            (s.start_sec * 1000.0 - 150.0, s.end_sec * 1000.0 - 50.0)
+            for s in (v2.segments or [])
+            if getattr(s, "low_confidence", False) or (s.segment_type != "break" and s.p85_ms > 120.0)
+        ]
+        if low_conf_spans:
+            filtered = [
+                (tp.time_ms, tp.bpm)
+                for tp in v2.timing_points
+                if not any(lo <= tp.time_ms <= hi for lo, hi in low_conf_spans)
+            ]
+            points = filtered if filtered else [(tp.time_ms, tp.bpm) for tp in v2.timing_points]
+        else:
+            points = [(tp.time_ms, tp.bpm) for tp in v2.timing_points]
     else:
         points = [(v1.offset_ms, v1.recommended_bpm)]
 

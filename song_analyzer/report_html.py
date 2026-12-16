@@ -1108,6 +1108,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <input type="checkbox" id="chkMergePulse" onchange="onMergePulseToggle()" />
             合并同脉冲拍层
           </label>
+          <label class="export-chk" title="默认关闭：自动过滤 low_confidence / p85>120ms 的不可靠段红线；勾选后强制导出全部段">
+            <input type="checkbox" id="chkIncludeLowConf" onchange="updateExportBox()" />
+            包含低置信段
+          </label>
           <span class="count-pill" id="exportPointCount"></span>
         </div>
         <div class="export-right no-print">
@@ -1776,28 +1780,45 @@ function setExportTab(tab) {
 }
 
 function buildDynamicPoints() {
-  const activeTps = getActiveV2TimingPoints();
-  if (useV2Mode && V2 && activeTps.length > 0) {
-    const mergeChk = document.getElementById('chkMergePulse');
-    const mergePulse = Boolean(mergeChk && mergeChk.checked);
+  const includeLowChk = document.getElementById('chkIncludeLowConf');
+  const includeLowConf = Boolean(includeLowChk && includeLowChk.checked);
+  const mergeChk = document.getElementById('chkMergePulse');
+  const mergePulse = Boolean(mergeChk && mergeChk.checked);
+  const segs = getActiveV2Segments();
+  const baseTps = (includeLowConf && V2 && Array.isArray(V2.raw_timing_points) && V2.raw_timing_points.length > 0 && !mergePulse)
+    ? V2.raw_timing_points
+    : getActiveV2TimingPoints();
+  if (useV2Mode && V2 && (baseTps.length > 0 || segs.length > 0)) {
     const hasPreMerged = Array.isArray(V2.raw_segments) && V2.raw_segments.length > (V2.segments || []).length;
-    const segs = getActiveV2Segments();
+    const isLowSeg = s => Boolean(s && (s.low_confidence || (s.segment_type !== 'break' && s.p85_ms > 120)));
     const pts = [];
-    for (let i = 0; i < activeTps.length; i++) {
-      const tp = activeTps[i];
-      if (mergePulse && !hasPreMerged && pts.length > 0 && segs.length > 0) {
-        const tSec = tp.time_ms / 1000.0;
-        const matchedSeg = segs.find(s => tSec >= s.start_sec - 0.15 && tSec <= s.end_sec + 0.05);
-        if (matchedSeg && matchedSeg.same_pulse_as_prev) {
-          continue;
-        }
+    for (let i = 0; i < baseTps.length; i++) {
+      const tp = baseTps[i];
+      const tSec = tp.time_ms / 1000.0;
+      const matchedSeg = segs.find(s => tSec >= s.start_sec - 0.15 && tSec < s.end_sec - 0.05);
+      if (!includeLowConf && isLowSeg(matchedSeg)) {
+        continue;
+      }
+      if (mergePulse && !hasPreMerged && pts.length > 0 && matchedSeg && matchedSeg.same_pulse_as_prev) {
+        continue;
       }
       pts.push({
         t_ms: Math.max(0, tp.time_ms + v2ShiftMs),
         bpm: tp.bpm,
       });
     }
-    return pts.length ? pts : [{ t_ms: Math.max(0, activeTps[0].time_ms + v2ShiftMs), bpm: activeTps[0].bpm }];
+    if (includeLowConf && segs.length > 0) {
+      segs.forEach(s => {
+        if (!isLowSeg(s)) return;
+        const tMs = Math.max(0, Number(s.offset_ms || s.start_sec * 1000.0) + v2ShiftMs);
+        const already = pts.some(p => Math.abs(p.t_ms - tMs) <= 200);
+        if (!already && s.mean_bpm > 0) {
+          pts.push({ t_ms: tMs, bpm: s.mean_bpm });
+        }
+      });
+      pts.sort((a, b) => a.t_ms - b.t_ms);
+    }
+    return pts.length ? pts : [{ t_ms: Math.max(0, (baseTps[0]?.time_ms ?? V1.offset_ms) + v2ShiftMs), bpm: baseTps[0]?.bpm ?? V1.recommended_bpm }];
   }
   return [{ t_ms: Math.max(0, activeOffsetMs), bpm: activeBpm }];
 }
