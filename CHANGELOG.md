@@ -2,6 +2,12 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.4.12] - 2026-12-17
+
+### Fixed
+- **4:3 附点八分切分低频底鼓反校验（`song_analyzer/bpm_v1.py`）**：当 V1 初步选出的主速 `B` 落在 `130–200 BPM` 且候选池中存在其 `3/4` 倍速伙伴 `B_sub`（`95–150 BPM`）时，利用低频底鼓起音包络比较 1 拍及 1/2/4 拍均值自相关；若 `B_sub` 的底鼓周期显著更强（1 拍 `>= 1.25×` 且 1/2/4 拍均值 `>= 1.15×`），自动回落至真速 `B_sub`（例如将 128 BPM EDM 的 170.67 BPM 附点切分陷阱拉回 128.0 BPM）并在 `v1.notes` 记录说明。
+- **放宽双 Drop EDM 滚奏拦截时长上限（`song_analyzer/cli.py`）**：`_is_buildup_snare_roll()` 在 `probe_mid_top_bpm < 700.0` 且 V1 高置信恒速时，支持单段 `<= 8.0s`、累计 `<= 16.0s`（或占全曲 `<= 10.0%`）的双 Drop 整倍滚奏（`×4/×8/×12/×16`）拦截，避免标准双 Drop EDM 误升高速管线。
+
 ## [1.4.11] - 2026-12-16
 
 ### Fixed

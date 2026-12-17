@@ -79,6 +79,38 @@ class BpmAnalysisResult:
         }
 
 
+def _kick_autocorr_124(kick_onset: np.ndarray, env_sr: float, bpm: float) -> tuple[float, float]:
+    """Compute normalized autocorrelation at 1-beat, 2-beat, and 4-beat lags on low-frequency kick onset."""
+    n = len(kick_onset)
+    if n < 32 or bpm <= 0.0:
+        return 0.0, 0.0
+    x = kick_onset - float(np.mean(kick_onset))
+    denom = float(np.dot(x, x))
+    if denom <= 1e-12:
+        return 0.0, 0.0
+
+    lag1 = int(round(env_sr * 60.0 / bpm))
+    if lag1 <= 0 or lag1 >= n // 2:
+        return 0.0, 0.0
+
+    def _peak_lag(target_lag: int, tol: int) -> float:
+        if target_lag >= n:
+            return 0.0
+        best_v = -1.0
+        for dl in range(-tol, tol + 1):
+            l = target_lag + dl
+            if 0 < l < n:
+                val = float(np.dot(x[:-l], x[l:])) / denom
+                if val > best_v:
+                    best_v = val
+        return max(0.0, best_v)
+
+    ac1 = _peak_lag(lag1, 1)
+    ac2 = _peak_lag(lag1 * 2, 2) if lag1 * 2 < n else ac1
+    ac4 = _peak_lag(lag1 * 4, 3) if lag1 * 4 < n else ac2
+    return ac1, (ac1 + ac2 + ac4) / 3.0
+
+
 def _autocorr_at_bpm(onset: np.ndarray, env_sr: float, bpm: float) -> float:
     """Normalized autocorrelation at lag corresponding to bpm (averaged over 1x and 2x beat lags)."""
     n = len(onset)
@@ -463,6 +495,29 @@ def analyze_bpm_v1(features: OnsetFeatures, audio_info: AudioInfo) -> BpmAnalysi
                 best = c
                 break
 
+    # 4:3 dotted-eighth syncopation guard: if best is in 130-200 BPM and has a 3/4 partner in 95-150 BPM
+    # with significantly stronger low-frequency kick periodicity (1-beat & 1/2/4-beat mean), prefer the 3/4 partner.
+    dotted_guard_note: Optional[str] = None
+    if 130.0 <= best.bpm <= 200.0 and features.kick_onset.size >= 32:
+        target_sub = best.bpm * 0.75
+        sub_partner = next(
+            (
+                c for c in candidates
+                if 95.0 <= c.bpm <= 150.0 and abs(c.bpm - target_sub) / target_sub <= 0.03
+            ),
+            None,
+        )
+        if sub_partner is not None:
+            sub_1, sub_mean = _kick_autocorr_124(features.kick_onset, env_sr, sub_partner.bpm)
+            hi_1, hi_mean = _kick_autocorr_124(features.kick_onset, env_sr, best.bpm)
+            if sub_1 >= 0.08 and sub_1 >= hi_1 * 1.25 and sub_mean >= hi_mean * 1.15:
+                old_best = best
+                best = sub_partner
+                dotted_guard_note = (
+                    f"低频底鼓周期检验已排除 4:3 附点切分陷阱（{old_best.snapped_bpm:g} BPM → {best.snapped_bpm:g} BPM；"
+                    f"底鼓 1拍自相关 {sub_1:.3f} vs {hi_1:.3f}，1/2/4拍均值 {sub_mean:.3f} vs {hi_mean:.3f}）。"
+                )
+
     best.is_recommended = True
 
     timeline, verdict, steady_pct = _build_timeline(perc_flux, env_sr, best.snapped_bpm, audio_info.duration)
@@ -478,6 +533,8 @@ def analyze_bpm_v1(features: OnsetFeatures, audio_info: AudioInfo) -> BpmAnalysi
     osu_tp = f"{int(round(best.offset_ms))},{beat_len_ms:.6f},4,1,0,100,1,0"
 
     notes: list[str] = []
+    if dotted_guard_note:
+        notes.append(dotted_guard_note)
     notes.append(
         f"推荐档位为 {best.snapped_bpm:g} BPM（实测 {best.bpm:.2f} BPM，关系：{best.relation}），"
         f"网格对齐比 {best.alignment_ratio:.2f}，自相关 {best.autocorr_strength:.3f}，p85 偏差 {best.p85_ms:.1f} ms。"

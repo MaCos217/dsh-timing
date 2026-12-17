@@ -31,23 +31,27 @@ def _is_buildup_snare_roll(
     v4: Optional[RhythmGameResult],
     duration: float,
     v2: Optional[VariableTempoResult] = None,
+    probe_mid_top_bpm: Optional[float] = None,
 ) -> tuple[bool, float, float]:
-    """Check whether V4 Extratone hits are merely a short EDM pre-drop snare roll (×4 / ×8 / ×12 / ×16).
+    """Check whether V4 Extratone hits are merely EDM pre-drop snare rolls (×4 / ×8 / ×12 / ×16).
 
-    When base V2 (pre-fusion) is also steady (`not v2.is_variable`) alongside high-confidence steady V1,
-    allows slightly wider short-roll budget (< 12.0s or < 6% of track duration).
+    Supports dual-drop EDM tracks (each roll <= 8.0s, total <= 16.0s or <= 10.0% of track duration)
+    when probe_mid_top_bpm < 700.0 and V1 is high-confidence steady.
     Returns (is_buildup_roll, total_extratone_duration_sec, peak_bpm).
     """
     if not (v4 and v4.extratone_sections):
         return False, 0.0, 0.0
+    if probe_mid_top_bpm is not None and probe_mid_top_bpm >= 700.0:
+        return False, 0.0, 0.0
     if v1.steady_coverage_pct < 90.0 or v1.alignment_ratio < 8.0 or v1.recommended_bpm <= 0.0:
         return False, 0.0, 0.0
 
-    total_ext_dur = sum(max(0.0, float(s.end_sec) - float(s.start_sec)) for s in v4.extratone_sections)
-    v2_steady = bool(v2 is not None and not v2.is_variable)
-    max_roll_sec = 12.0 if v2_steady else 10.0
-    max_roll_ratio = 0.06 if v2_steady else 0.05
-    is_short = (total_ext_dur < max_roll_sec) or (duration > 0.0 and (total_ext_dur / duration) < max_roll_ratio)
+    sec_durs = [max(0.0, float(s.end_sec) - float(s.start_sec)) for s in v4.extratone_sections]
+    total_ext_dur = sum(sec_durs)
+    if any(d > 8.0 for d in sec_durs):
+        return False, total_ext_dur, 0.0
+
+    is_short = (total_ext_dur <= 16.0) or (duration > 0.0 and (total_ext_dur / duration) <= 0.10)
     if not is_short:
         return False, total_ext_dur, 0.0
 
@@ -325,7 +329,9 @@ def format_markdown_summary(
     for n in v1.notes:
         lines.append(f"- {n}")
     if (not high_bpm_mode) and (not auto_routed_to_high_bpm) and v4 and v4.extratone_sections:
-        is_roll, _, _ = _is_buildup_snare_roll(v1, v4, float(info.get("duration", 0.0)), v2=v2)
+        is_roll, _, _ = _is_buildup_snare_roll(
+            v1, v4, float(info.get("duration", 0.0)), v2=v2, probe_mid_top_bpm=probe_mid_top_bpm
+        )
         if not is_roll:
             lines.append(
                 f"- 检测到强 Extratone / 超高速脉冲（最高 ~{v4.max_extratone_bpm:.0f} BPM），如需获取真实高速段 BPM 与红线，建议改用 `analyze_high_bpm` 工具重新分析。"
@@ -543,7 +549,9 @@ def run_analysis_ex(
             if in_buffer_low_conf:
                 should_upgrade = True
             elif has_extratone:
-                is_roll, roll_dur, roll_peak_bpm = _is_buildup_snare_roll(v1, v4, float(info.duration), v2=v2)
+                is_roll, roll_dur, roll_peak_bpm = _is_buildup_snare_roll(
+                    v1, v4, float(info.duration), v2=v2, probe_mid_top_bpm=probe_mid_top_bpm
+                )
                 if is_roll:
                     v4.notes.append(
                         f"检测到短时滚奏（~{roll_peak_bpm:.0f} BPM，累计 {roll_dur:.1f}s，主速整倍滚奏），"

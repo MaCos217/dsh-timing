@@ -47,12 +47,11 @@ def _make_v1(bpm: float = 174.0, conf: str = "高") -> BpmAnalysisResult:
 
 
 class TestV149Regressions(unittest.TestCase):
-    def test_version_1_4_11_and_core_deps_only_plus_wasm_ogg(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.4.11")
+    def test_version_sync_v149_plus_and_core_deps_only_plus_wasm_ogg(self) -> None:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.4.11")
+        self.assertEqual(song_analyzer.__version__, pkg["version"])
         self.assertIn("@wasm-audio-decoders/ogg-vorbis", pkg.get("dependencies", {}))
         with open(os.path.join(root, "index.js"), "r", encoding="utf-8") as f:
             js = f.read()

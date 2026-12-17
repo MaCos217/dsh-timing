@@ -99,9 +99,12 @@ class TestV148Regressions(unittest.TestCase):
         self.assertAlmostEqual(dur, 6.5, places=1)
         self.assertAlmostEqual(peak, 2100.0, places=1)
 
-        # Also check x16 (175 * 16 = 2800 BPM) with 11s roll when base V2 is steady (< 12s budget)
-        v4_x16 = _make_v4([ExtratoneSection(50.0, 61.0, 2800.0, 46.67, 10.5)])
-        self.assertTrue(_is_buildup_snare_roll(v1, v4_x16, 140.0, v2=v2_steady)[0])
+        # Also check x16 (175 * 16 = 2800 BPM) with two 5.5s rolls (total 11s <= 16s, each <= 8s)
+        v4_x16 = _make_v4([
+            ExtratoneSection(50.0, 55.5, 2800.0, 46.67, 10.5),
+            ExtratoneSection(100.0, 105.5, 2800.0, 46.67, 10.5),
+        ])
+        self.assertTrue(_is_buildup_snare_roll(v1, v4_x16, 140.0, v2=v2_steady, probe_mid_top_bpm=680.0)[0])
 
         # End-to-end run_analysis_ex check: must NOT escalate to high_bpm
         dummy_audio = np.zeros(44100, dtype=np.float32)
@@ -122,7 +125,7 @@ class TestV148Regressions(unittest.TestCase):
             patch("song_analyzer.cli.extract_onset_features", return_value=object()),
             patch("song_analyzer.cli.analyze_bpm_v1", return_value=v1),
             patch("song_analyzer.cli.analyze_variable_tempo_v2", return_value=v2_steady),
-            patch("song_analyzer.cli.probe_midband_modulation", return_value={"mid_top_bpm": 700.0, "mid_top_snr": 7.5, "elapsed_ms": 40.0}),
+            patch("song_analyzer.cli.probe_midband_modulation", return_value={"mid_top_bpm": 680.0, "mid_top_snr": 7.5, "elapsed_ms": 40.0}),
             patch("song_analyzer.cli.analyze_rhythm_game_v4", return_value=v4_x12),
             patch("song_analyzer.cli.analyze_style_v3", return_value=None),
             patch("song_analyzer.cli.analyze_audio_quality", return_value=None),
