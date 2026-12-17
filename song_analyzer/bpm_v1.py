@@ -208,6 +208,25 @@ def _find_best_phase_and_alignment(
     return offset_ms, alignment_ratio, half_beat_ratio
 
 
+def _compute_sub16_grid_p85_ms(
+    perc_flux: np.ndarray, env_sr: float, bpm: float, offset_ms: float
+) -> float:
+    """Compute p85 timing error (ms) of full-band onset peaks against the 1/16th-note grid (beat_period / 4)."""
+    nz = perc_flux[perc_flux > 0]
+    if nz.size < 20 or bpm <= 0.0:
+        return 999.0
+    sig_thresh = float(np.percentile(nz, 55))
+    min_dist = max(1, int(round(0.03 * env_sr)))
+    peaks, _ = find_peaks(perc_flux, height=sig_thresh, distance=min_dist)
+    if peaks.size < 12:
+        return 999.0
+    sub_period_ms = (60000.0 / bpm) / 4.0
+    peak_times_ms = peaks.astype(np.float64) * (1000.0 / env_sr)
+    rem = (peak_times_ms - offset_ms) % sub_period_ms
+    dist_ms = np.minimum(rem, sub_period_ms - rem)
+    return round(float(np.percentile(dist_ms, 85)), 1)
+
+
 def _compute_beat_grid_jitter(
     perc_flux: np.ndarray, env_sr: float, bpm: float, offset_ms: float
 ) -> tuple[float, float]:
@@ -537,7 +556,26 @@ def analyze_bpm_v1(features: OnsetFeatures, audio_info: AudioInfo) -> BpmAnalysi
 
     timeline, verdict, steady_pct = _build_timeline(perc_flux, env_sr, best.snapped_bpm, audio_info.duration)
 
-    if best.alignment_ratio >= 4.0 and best.p85_ms <= 12.0 and steady_pct >= 80.0:
+    # Lazy 1/16th-note syncopation p85 calibration:
+    # Only triggers when full-band whole-beat p85 > 45ms on a high-confidence steady track.
+    syncopated_p85_note: Optional[str] = None
+    syncopated_calibrated = False
+    if best.p85_ms > 45.0 and steady_pct >= 85.0 and best.alignment_ratio >= 6.0 and features.kick_onset.size >= 32:
+        sub16_p85_ms = _compute_sub16_grid_p85_ms(perc_flux, env_sr, best.snapped_bpm, best.offset_ms)
+        if sub16_p85_ms < 25.0:
+            low_p85_ms, low_cov = _compute_beat_grid_jitter(
+                features.kick_onset, env_sr, best.snapped_bpm, best.offset_ms
+            )
+            if low_cov >= 0.25 and low_p85_ms < 35.0 and low_p85_ms < best.p85_ms * 0.5:
+                old_p85 = best.p85_ms
+                best.p85_ms = round(low_p85_ms, 1)
+                syncopated_calibrated = True
+                syncopated_p85_note = (
+                    f"检测到显著 1/16 切分旋律（1/16 细分格 p85 = {sub16_p85_ms:.1f} ms），"
+                    f"主拍对齐偏差 p85 已改用低频底鼓带测算（{old_p85:.1f} ms → {best.p85_ms:.1f} ms，底鼓覆盖率 {low_cov * 100:.0f}%）。"
+                )
+
+    if best.alignment_ratio >= 4.0 and (best.p85_ms <= 12.0 or (syncopated_calibrated and best.p85_ms <= 18.0)) and steady_pct >= 80.0:
         confidence = "高"
     elif best.alignment_ratio >= 2.5 and best.p85_ms <= 22.0 and steady_pct >= 60.0:
         confidence = "中"
@@ -550,6 +588,8 @@ def analyze_bpm_v1(features: OnsetFeatures, audio_info: AudioInfo) -> BpmAnalysi
     notes: list[str] = []
     if dotted_guard_note:
         notes.append(dotted_guard_note)
+    if syncopated_p85_note:
+        notes.append(syncopated_p85_note)
     notes.append(
         f"推荐档位为 {best.snapped_bpm:g} BPM（实测 {best.bpm:.2f} BPM，关系：{best.relation}），"
         f"网格对齐比 {best.alignment_ratio:.2f}，自相关 {best.autocorr_strength:.3f}，p85 偏差 {best.p85_ms:.1f} ms。"

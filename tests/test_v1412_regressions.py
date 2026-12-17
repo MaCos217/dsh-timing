@@ -32,12 +32,11 @@ def _make_pulse_env(env_sr: float, dur: float, bpm: float, amp: float = 1.0, wid
 
 
 class TestV1412Regressions(unittest.TestCase):
-    def test_version_1_5_1(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.5.1")
+    def test_version_sync_v151_plus(self) -> None:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.5.1")
+        self.assertEqual(song_analyzer.__version__, pkg["version"])
 
     def test_steady_v2_sync_to_v1_zero_ms_delta_with_chart_exports(self) -> None:
         v1 = BpmAnalysisResult(

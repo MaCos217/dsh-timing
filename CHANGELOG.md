@@ -2,6 +2,13 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.5.2] - 2026-12-17
+
+### Fixed
+- **1/16 切分恒速曲低频底鼓 `p85` 校准（`song_analyzer/bpm_v1.py`）**：针对 `Cheerio!.ogg` 等 1/16 附点切分旋律曲目，新增严格懒触发的 `p85` 校准逻辑（仅当全频段 `p85_ms > 45.0`、`steady_coverage_pct >= 85.0` 且 `alignment_ratio >= 6.0` 时触发）：
+  - 双重验证要求全频段起音峰到 1/16 细分格线的 `sub16_p85_ms < 25.0 ms`，且低频底鼓带起音峰整拍覆盖率 `>= 25%`、`low_p85_ms < 35.0 ms`（且 `< 原 p85 × 0.5`）；
+  - 通过后采用 `low_p85_ms` 作为最终 `p85_ms`（保持原有精准 `offset_ms` 不变）并重评 `confidence`（恢复为「高」），同时在 `v1.notes` 记录说明；真正乱拍/随机漂移曲无法通过 1/16 细分格门控，保持低置信度。
+
 ## [1.5.1] - 2026-12-17
 
 ### Fixed
