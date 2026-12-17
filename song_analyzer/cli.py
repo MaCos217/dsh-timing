@@ -68,6 +68,44 @@ def _is_buildup_snare_roll(
     return True, total_ext_dur, peak_bpm
 
 
+def _sync_steady_v2_to_v1(v1: BpmAnalysisResult, v2: Optional[VariableTempoResult]) -> None:
+    """When v2 is steady (not is_variable), align v2.segments & v2.timing_points to exact v1 offset/BPM (0 ms delta)."""
+    if v2 is None or v2.is_variable or v1.recommended_bpm <= 0.0:
+        return
+    base_bpm = float(v1.recommended_bpm)
+    total_dur = float(v1.audio_info.get("duration", 0.0)) if isinstance(v1.audio_info, dict) else 0.0
+    if total_dur <= 0.0 and v2.segments:
+        total_dur = max(float(s.end_sec) for s in v2.segments)
+    beat_len_ms = 60000.0 / base_bpm
+    beat_count = max(1, int(round(total_dur * base_bpm / 60.0))) if total_dur > 0.0 else 1
+    v2.tempo_mode = "恒速"
+    v2.bpm_min = round(base_bpm, 2)
+    v2.bpm_max = round(base_bpm, 2)
+    v2.bpm_median = round(base_bpm, 2)
+    v2.segments = [
+        TempoSegment(
+            start_sec=0.0,
+            end_sec=round(total_dur, 2),
+            start_bpm=round(base_bpm, 2),
+            end_bpm=round(base_bpm, 2),
+            mean_bpm=round(base_bpm, 2),
+            offset_ms=round(float(v1.offset_ms), 2),
+            segment_type="constant",
+            beat_count=beat_count,
+            p85_ms=round(float(v1.p85_ms), 2),
+            low_confidence=False,
+        )
+    ]
+    v2.timing_points = [
+        TimingPoint(
+            time_ms=round(float(v1.offset_ms), 2),
+            bpm=round(base_bpm, 2),
+            beat_length_ms=round(beat_len_ms, 6),
+            osu_line=v1.osu_timing_point,
+        )
+    ]
+
+
 def _reconcile_steady_octave_v2(
     v1: BpmAnalysisResult,
     v2: Optional[VariableTempoResult],
@@ -418,7 +456,8 @@ def run_high_bpm_analysis(
     audio, sr, info = load_audio(audio_path, target_sr=44100)
     audio_22k = audio[::2] if sr > 26000 else audio
     sr_22k = sr // 2 if sr > 26000 else sr
-    features = extract_onset_features(audio_22k, sr_22k, target_env_sr=250.0)
+    # High-BPM hybrid mode uses full-precision 500 Hz median-filter HPSS for exact base_v2 segment boundaries
+    features = extract_onset_features(audio, sr, target_env_sr=500.0, high_precision=True)
     v1 = analyze_bpm_v1(features, info)
     base_v2 = analyze_variable_tempo_v2(features, info)
     dual_envs = compute_dual_band_envelopes(audio, sr=sr)
@@ -438,6 +477,7 @@ def run_high_bpm_analysis(
         dual_envelopes=dual_envs,
     )
     _reconcile_steady_octave_v2(v1, v2)
+    _sync_steady_v2_to_v1(v1, v2)
     v3 = (
         analyze_style_v3(audio_22k, sr_22k, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
         if enable_v3
@@ -523,7 +563,9 @@ def run_analysis_ex(
         probe_mid_top_bpm = probe["mid_top_bpm"]
 
         if probe_mid_top_bpm >= 900.0:
-            # Direct automatic upgrade to high-BPM hybrid pipeline (zero re-decoding)
+            # Direct automatic upgrade to high-BPM hybrid pipeline with high-precision 500 Hz base_v2
+            hp_features = extract_onset_features(audio, sr, target_env_sr=500.0, high_precision=True)
+            base_v2_hp = analyze_variable_tempo_v2(hp_features, info)
             dual_envs = compute_dual_band_envelopes(audio, sr=sr)
             high_res = analyze_high_bpm(
                 audio=audio,
@@ -534,12 +576,13 @@ def run_analysis_ex(
                 max_bpm=max_bpm,
             )
             v2 = fuse_high_bpm_into_v2(
-                v2,
+                base_v2_hp,
                 high_res,
                 info.duration,
                 override_min_bpm=300.0,
                 dual_envelopes=dual_envs,
             )
+            features = hp_features
             auto_routed = True
         else:
             # Run V4 once; upgrade if V4 detects real Extratone pulses (>=950 BPM),
@@ -565,6 +608,8 @@ def run_analysis_ex(
                     should_upgrade = True
 
             if should_upgrade:
+                hp_features = extract_onset_features(audio, sr, target_env_sr=500.0, high_precision=True)
+                base_v2_hp = analyze_variable_tempo_v2(hp_features, info)
                 dual_envs = compute_dual_band_envelopes(audio, sr=sr)
                 high_res = analyze_high_bpm(
                     audio=audio,
@@ -575,16 +620,18 @@ def run_analysis_ex(
                     max_bpm=max_bpm,
                 )
                 v2 = fuse_high_bpm_into_v2(
-                    v2,
+                    base_v2_hp,
                     high_res,
                     info.duration,
                     override_min_bpm=300.0,
                     dual_envelopes=dual_envs,
                 )
+                features = hp_features
                 auto_routed = True
                 v4 = None  # Recompute V4 below with the fused high-BPM V2 redlines
 
     reconciled = _reconcile_steady_octave_v2(v1, v2)
+    _sync_steady_v2_to_v1(v1, v2)
     if reconciled and v4 is not None:
         v4.chart_exports = _build_chart_exports(v1, v2, v4.meter_numerator)
     v3 = (

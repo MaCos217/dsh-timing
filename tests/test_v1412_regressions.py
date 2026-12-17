@@ -11,9 +11,10 @@ import numpy as np
 import song_analyzer
 from song_analyzer.audio_io import AudioInfo
 from song_analyzer.bpm_v1 import BpmAnalysisResult, analyze_bpm_v1
-from song_analyzer.cli import _is_buildup_snare_roll
+from song_analyzer.cli import _is_buildup_snare_roll, _sync_steady_v2_to_v1
 from song_analyzer.hpss import OnsetFeatures
-from song_analyzer.rhythm_v4 import ChartExports, ExtratoneSection, RhythmGameResult, SubdivisionStats
+from song_analyzer.rhythm_v4 import ChartExports, ExtratoneSection, RhythmGameResult, SubdivisionStats, _build_chart_exports
+from song_analyzer.tempo_v2 import TempoSegment, TimingPoint, VariableTempoResult
 
 
 def _make_pulse_env(env_sr: float, dur: float, bpm: float, amp: float = 1.0, width_ms: float = 12.0) -> np.ndarray:
@@ -31,12 +32,53 @@ def _make_pulse_env(env_sr: float, dur: float, bpm: float, amp: float = 1.0, wid
 
 
 class TestV1412Regressions(unittest.TestCase):
-    def test_version_1_5_0(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.5.0")
+    def test_version_1_5_1(self) -> None:
+        self.assertEqual(song_analyzer.__version__, "1.5.1")
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.5.0")
+        self.assertEqual(pkg["version"], "1.5.1")
+
+    def test_steady_v2_sync_to_v1_zero_ms_delta_with_chart_exports(self) -> None:
+        v1 = BpmAnalysisResult(
+            recommended_bpm=128.0,
+            measured_bpm=128.0,
+            offset_ms=462.9,
+            first_sound_ms=462.9,
+            verdict="同速",
+            confidence="高",
+            p85_ms=4.5,
+            alignment_ratio=12.5,
+            steady_coverage_pct=98.0,
+            osu_timing_point="463,468.750000,4,1,0,100,1,0",
+            candidates=[],
+            timeline=[],
+            notes=[],
+            audio_info={"duration": 160.0, "codec": "vorbis", "bitrate_kbps": 192},
+            waveform_peaks=[],
+        )
+        # V2 steady with quantized 468.0 ms offset (5 ms drift from v1.offset_ms=462.9)
+        v2 = VariableTempoResult(
+            is_variable=False,
+            tempo_mode="恒速",
+            bpm_min=128.0,
+            bpm_max=128.0,
+            bpm_median=128.0,
+            segments=[TempoSegment(0.0, 160.0, 128.0, 128.0, 128.0, 468.0, "constant", 341, 5.0)],
+            timing_points=[TimingPoint(468.0, 128.0, 468.75, "468,468.750000,4,1,0,100,1,0")],
+            beat_times_sec=[],
+            beat_bpms=[],
+            viterbi_times_sec=[],
+            viterbi_bpms=[],
+            ramp_model=None,
+            backend="dp_tempogram",
+            notes=[],
+        )
+        _sync_steady_v2_to_v1(v1, v2)
+        exports = _build_chart_exports(v1, v2, meter_num=4)
+        self.assertEqual(len(v2.timing_points), 1)
+        self.assertAlmostEqual(v2.timing_points[0].time_ms, 462.9, places=1)
+        self.assertEqual(v2.timing_points[0].osu_line, exports.osu_timing_points)
 
     def test_dotted_eighth_4_to_3_kick_guard_picks_128_over_170_67(self) -> None:
         # Simulate Cheerio!-style 128 BPM EDM:

@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.5.1] - 2026-12-17
+
+### Fixed
+- **消除恒速曲 `v2.timing_points` 与 `v4.chart_exports.osu_timing_points` 的 5 ms 网格偏差（`song_analyzer/cli.py`）**：新增 `_sync_steady_v2_to_v1()`，当 `v2.is_variable == False` 时统一以精确 `v1.offset_ms`、`v1.recommended_bpm` 与 `v1.osu_timing_point` 生成唯一恒速段与单条红线，确保两处导出 0 ms 误差、逐字符一致。
+- **恢复高速混合曲（如《2022》）全部高速段与红线精度，同时保住常规曲 50%+ 提速（`song_analyzer/hpss.py`、`cli.py`）**：
+  - 常规曲继续使用 22.05 kHz `float32` + O(N) 可分离 HPSS（垂直核收紧为 `size=7` 增强瞬态锐度），保持约 3× 提速；
+  - 进入高速混合管线（`auto_routed == True` 或 `high_bpm == True`）时，自动启用 `high_precision=True`（500 Hz 2D 中值滤波 HPSS）重算 `base_v2` 再融合，100% 恢复 `23.51–34.01s` 高速段、`39165 ms` 主副歌红线与 `10 = 10` 条导出红线。
+
 ## [1.5.0] - 2026-12-17
 
 ### Performance (3× Speedup, Zero Accuracy Regression, Zero New Dependencies)

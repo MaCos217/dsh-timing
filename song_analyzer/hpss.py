@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import numpy as np
-from scipy.ndimage import uniform_filter1d
+from scipy.ndimage import median_filter, uniform_filter1d
 from scipy.signal import butter, sosfiltfilt, stft
 
 
@@ -68,8 +68,20 @@ def detect_first_significant_sound_ms(audio: np.ndarray, sr: int) -> float:
     return round(first_idx * 1000.0 / sr, 1)
 
 
-def extract_onset_features(audio: np.ndarray, sr: int, target_env_sr: float = 250.0) -> OnsetFeatures:
-    """Extract sharp HPSS percussive spectral flux + kick onset without sub-bass tail lag."""
+def extract_onset_features(
+    audio: np.ndarray,
+    sr: int,
+    target_env_sr: float = 250.0,
+    high_precision: bool = False,
+) -> OnsetFeatures:
+    """Extract sharp HPSS percussive spectral flux + kick onset without sub-bass tail lag.
+
+    When `high_precision=False` (default for regular tracks), uses fast O(N) 1D separable HPSS at 22.05 kHz.
+    When `high_precision=True` (used for high-BPM hybrid tracks), uses exact 2D median-filter HPSS at 500 Hz.
+    """
+    if high_precision and target_env_sr < 500.0:
+        target_env_sr = 500.0
+
     # Downsample to ~22.05 kHz (zero-copy view) if input is >= 26 kHz
     if sr > 26000:
         audio_22k = np.asarray(audio[::2], dtype=np.float32)
@@ -93,7 +105,7 @@ def extract_onset_features(audio: np.ndarray, sr: int, target_env_sr: float = 25
     raw_kick_onset = np.maximum(0.0, np.diff(kick_env, prepend=kick_env[0]))
     kick_onset = _normalize(_local_adaptive_threshold(raw_kick_onset, int(0.18 * env_sr)))
 
-    # 2. Fast HPSS on 22.05kHz STFT with fine 5.8ms hop (nperseg=512, hop=128) for exact attack timing
+    # 2. HPSS on 22.05kHz STFT with fine 5.8ms hop (nperseg=512, hop=128) for exact attack timing
     nperseg = 512
     noverlap = 384  # hop = 128 (~5.8 ms)
     f, t, Zxx = stft(audio_22k, fs=sr_22k, nperseg=nperseg, noverlap=noverlap)
@@ -102,10 +114,14 @@ def extract_onset_features(audio: np.ndarray, sr: int, target_env_sr: float = 25
     # Mild log compression for HPSS separation
     log_mag = np.log1p(5.0 * mag)
 
-    # Fast O(N) 1D separable HPSS (180x faster than 2D median_filter, preserves 5.8ms attack precision):
-    # Horizontal smooth -> harmonic; Vertical smooth -> percussive
-    H = uniform_filter1d(log_mag, size=13, axis=1)
-    P = uniform_filter1d(log_mag, size=11, axis=0)
+    if high_precision:
+        # Exact 2D median-filter HPSS for maximum transient sharpness on high-BPM hybrid tracks
+        H = median_filter(log_mag, size=(1, 13))
+        P = median_filter(log_mag, size=(11, 1))
+    else:
+        # Fast O(N) 1D separable HPSS with crisp vertical kernel (size=7) for regular tracks
+        H = uniform_filter1d(log_mag, size=13, axis=1)
+        P = uniform_filter1d(log_mag, size=7, axis=0)
     eps = np.float32(1e-10)
     perc_mask = (P * P) / (H * H + P * P + eps)
     perc_spec = log_mag * perc_mask
