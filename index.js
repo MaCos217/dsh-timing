@@ -411,6 +411,16 @@ async function decodeOggToTempWav(audioPath) {
   }
 }
 
+let cachedHasFfmpeg = null
+function hasSystemFfmpeg() {
+  if (cachedHasFfmpeg !== null) return cachedHasFfmpeg
+  const binName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
+  const pathEnv = process.env.PATH || process.env.Path || ''
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean)
+  cachedHasFfmpeg = dirs.some((d) => existsSync(path.join(d, binName)))
+  return cachedHasFfmpeg
+}
+
 function oggHasTheoraStream(audioPath) {
   let fd = null
   try {
@@ -616,9 +626,9 @@ async function runPythonWrapper(audioPath, outputDir, { highBpm = false, autoHig
   const ext = path.extname(audioPath).toLowerCase()
   const isOgg = ext === '.ogg' || ext === '.oga'
 
-  // Fast 4KB header pre-check: if OGG embeds a Theora video/cover stream, decode directly via WASM
-  // to avoid a doomed first miniaudio attempt.
-  if (isOgg && oggHasTheoraStream(audioPath)) {
+  // Fast 4KB header pre-check: only pre-decode Theora-embedded OGG via WASM when system ffmpeg is absent;
+  // when ffmpeg is installed, let the persistent Python worker decode directly via ffmpeg pipe (faster & preserves metadata).
+  if (isOgg && !hasSystemFfmpeg() && oggHasTheoraStream(audioPath)) {
     let tmpDir = null
     try {
       const decoded = await decodeOggToTempWav(audioPath)

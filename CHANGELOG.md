@@ -2,6 +2,12 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.6.1] - 2026-12-17
+
+### Fixed
+- **移除 `cli.py` 的 `ThreadPoolExecutor` 多线程并行，恢复单线程顺序执行 `v3 / v4 / quality`**：修复 Windows NumPy/SciPy (OpenBLAS) 环境下多线程引发的 OpenBLAS 线程过载与 GIL 争用导致暖态变慢的问题，同时完整保留 `v1.6.0` 常驻 Python Worker 与 `sub16_p85_ms` 校准。
+- **优化 `index.js` 的 `oggHasTheoraStream()` 触发策略**：仅当系统未安装 `ffmpeg` 时才对含 `theora` 流的 `.ogg` 预解码为临时 WAV 走 WASM；若系统已有 `ffmpeg`，直接交由常驻 Python Worker 走 `ffmpeg` 管道解码（更快且保留原始元数据）。
+
 ## [1.6.0] - 2026-12-17
 
 ### Added & Fixed (Zero New Dependencies)

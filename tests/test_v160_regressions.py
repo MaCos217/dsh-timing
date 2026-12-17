@@ -31,15 +31,16 @@ def _add_pulses(env: np.ndarray, env_sr: float, times_sec: np.ndarray, amp: floa
 
 
 class TestV160Regressions(unittest.TestCase):
-    def test_version_1_6_0_and_worker_ogg_precheck_in_index_js(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.6.0")
+    def test_version_1_6_1_and_worker_ogg_precheck_in_index_js(self) -> None:
+        self.assertEqual(song_analyzer.__version__, "1.6.1")
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.6.0")
+        self.assertEqual(pkg["version"], "1.6.1")
         with open(os.path.join(root, "index.js"), "r", encoding="utf-8") as f:
             js = f.read()
         self.assertIn("oggHasTheoraStream", js)
+        self.assertIn("hasSystemFfmpeg", js)
         self.assertIn("--worker", js)
 
     def test_melbourne_bounce_offbeat_bass_still_calibrates_via_sub16_grid(self) -> None:
