@@ -24,6 +24,7 @@ import time
 from typing import Optional
 
 import numpy as np
+from scipy.ndimage import maximum_filter1d
 from scipy.signal import butter, find_peaks, sosfilt, sosfiltfilt
 
 from .audio_io import AudioInfo, load_audio
@@ -535,6 +536,7 @@ def _phase_fold_stats(
     start_sec: float,
     end_sec: float,
     bpm: float,
+    sharpness_only: bool = False,
 ) -> tuple[float, float, int, float, float]:
     """Compute (offset_ms, p85_ms, beat_count, fill_rate, comb_sharpness) via sub-ms phase folding."""
     i0 = max(0, int(round(start_sec * env_sr)))
@@ -551,8 +553,7 @@ def _phase_fold_stats(
     bin_idx = np.floor(((t_frames % period_sec) / period_sec) * n_bins).astype(np.int32)
     bin_idx = np.clip(bin_idx, 0, n_bins - 1)
 
-    phase_hist = np.zeros(n_bins, dtype=np.float64)
-    np.add.at(phase_hist, bin_idx, np.maximum(0.0, seg))
+    phase_hist = np.bincount(bin_idx, weights=np.maximum(0.0, seg), minlength=n_bins).astype(np.float64)
 
     sigma_sec = min(0.0012, period_sec * 0.06)
     sigma_bins = max(0.6, (sigma_sec / period_sec) * n_bins)
@@ -574,6 +575,9 @@ def _phase_fold_stats(
     mean_h = float(np.mean(smooth_hist)) + 1e-12
     comb_sharpness = y_c / mean_h
 
+    if sharpness_only:
+        return 0.0, 0.0, beat_count, 0.0, comb_sharpness
+
     phase_frac = ((pk + 0.5 + delta) % n_bins) / float(n_bins)
     phase_sec = phase_frac * period_sec
 
@@ -588,16 +592,12 @@ def _phase_fold_stats(
         slot_thresh = float(np.median(seg) + 0.35 * np.std(seg))
         n_slots = max(1, int(math.floor((end_sec - aligned_start) / period_sec)) + 1)
         half_tol_frames = max(1, int(round(0.25 * period_sec * env_sr)))
-        hits = 0
-        for k in range(n_slots):
-            t_beat = aligned_start + k * period_sec
-            if t_beat > end_sec:
-                break
-            c_idx = int(round(t_beat * env_sr)) - i0
-            a = max(0, c_idx - half_tol_frames)
-            b = min(len(seg), c_idx + half_tol_frames + 1)
-            if b > a and float(np.max(seg[a:b])) >= slot_thresh:
-                hits += 1
+        local_max = maximum_filter1d(seg, size=2 * half_tol_frames + 1, mode="constant", cval=-np.inf)
+        t_beats = aligned_start + np.arange(n_slots, dtype=np.float64) * period_sec
+        valid_t = t_beats <= end_sec
+        c_idx = np.rint(t_beats[valid_t] * env_sr).astype(np.int64) - i0
+        in_bounds = (c_idx >= 0) & (c_idx < len(seg))
+        hits = int(np.count_nonzero(local_max[c_idx[in_bounds]] >= slot_thresh))
         fill_rate = round(hits / float(max(1, n_slots)), 3)
 
         pk_thresh = float(np.percentile(nz, 70))
@@ -671,7 +671,9 @@ def _refine_segment_bpm_long_baseline(
         best_score = -1.0
         best_b = chosen_bpm
         for g_bpm in grid:
-            _, _, _, _, g_sharp = _phase_fold_stats(transient_env, env_sr, start_sec, end_sec, float(g_bpm))
+            _, _, _, _, g_sharp = _phase_fold_stats(
+                transient_env, env_sr, start_sec, end_sec, float(g_bpm), sharpness_only=True
+            )
             g_bin = int(round((g_bpm / 60.0) / df))
             g_mag = float(mag[min(len(mag) - 1, max(1, g_bin))])
             mag_norm = g_mag / (chosen_mag + 1e-12)

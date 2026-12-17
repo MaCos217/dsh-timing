@@ -549,9 +549,6 @@ def run_analysis_ex(
     audio, sr, info = load_audio(audio_path, target_sr=44100)
     audio_22k = audio[::2] if sr > 26000 else audio
     sr_22k = sr // 2 if sr > 26000 else sr
-    features = extract_onset_features(audio_22k, sr_22k, target_env_sr=250.0)
-    v1 = analyze_bpm_v1(features, info)
-    v2 = analyze_variable_tempo_v2(features, info) if enable_v2 else None
 
     auto_routed = False
     probe_mid_top_bpm: Optional[float] = None
@@ -562,35 +559,41 @@ def run_analysis_ex(
         probe = probe_midband_modulation(audio, sr)
         probe_mid_top_bpm = probe["mid_top_bpm"]
 
-        if probe_mid_top_bpm >= 900.0:
-            # Direct automatic upgrade to high-BPM hybrid pipeline with high-precision 500 Hz base_v2
-            hp_features = extract_onset_features(audio, sr, target_env_sr=500.0, high_precision=True)
-            base_v2_hp = analyze_variable_tempo_v2(hp_features, info)
-            dual_envs = compute_dual_band_envelopes(audio, sr=sr)
-            high_res = analyze_high_bpm(
-                audio=audio,
-                sr=sr,
-                audio_info=info,
-                dual_envelopes=dual_envs,
-                min_bpm=min_bpm,
-                max_bpm=max_bpm,
-            )
-            v2 = fuse_high_bpm_into_v2(
-                base_v2_hp,
-                high_res,
-                info.duration,
-                override_min_bpm=300.0,
-                dual_envelopes=dual_envs,
-            )
-            features = hp_features
-            auto_routed = True
-        else:
+    if auto_high_bpm and enable_v2 and probe_mid_top_bpm is not None and probe_mid_top_bpm >= 900.0:
+        # Direct automatic upgrade to high-BPM hybrid pipeline with high-precision 500 Hz features
+        hp_features = extract_onset_features(audio, sr, target_env_sr=500.0, high_precision=True)
+        v1 = analyze_bpm_v1(hp_features, info)
+        base_v2_hp = analyze_variable_tempo_v2(hp_features, info)
+        dual_envs = compute_dual_band_envelopes(audio, sr=sr)
+        high_res = analyze_high_bpm(
+            audio=audio,
+            sr=sr,
+            audio_info=info,
+            dual_envelopes=dual_envs,
+            min_bpm=min_bpm,
+            max_bpm=max_bpm,
+        )
+        v2 = fuse_high_bpm_into_v2(
+            base_v2_hp,
+            high_res,
+            info.duration,
+            override_min_bpm=300.0,
+            dual_envelopes=dual_envs,
+        )
+        features = hp_features
+        auto_routed = True
+    else:
+        features = extract_onset_features(audio_22k, sr_22k, target_env_sr=250.0)
+        v1 = analyze_bpm_v1(features, info)
+        v2 = analyze_variable_tempo_v2(features, info) if enable_v2 else None
+
+        if auto_high_bpm and enable_v2:
             # Run V4 once; upgrade if V4 detects real Extratone pulses (>=950 BPM),
             # or if probe is in the 700–900 BPM buffer zone with low V1 confidence.
             # Intercept short EDM pre-drop 32nd-note snare rolls (×4 / ×8 of a high-confidence steady V1 BPM).
             v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio_22k, sr=sr_22k) if enable_v4 else None
             has_extratone = bool(v4 and v4.extratone_sections)
-            in_buffer_low_conf = (probe_mid_top_bpm >= 700.0) and (v1.confidence == "低")
+            in_buffer_low_conf = (probe_mid_top_bpm is not None and probe_mid_top_bpm >= 700.0) and (v1.confidence == "低")
 
             should_upgrade = False
             if in_buffer_low_conf:

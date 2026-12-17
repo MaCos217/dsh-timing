@@ -556,6 +556,45 @@ def analyze_bpm_v1(features: OnsetFeatures, audio_info: AudioInfo) -> BpmAnalysi
 
     timeline, verdict, steady_pct = _build_timeline(perc_flux, env_sr, best.snapped_bpm, audio_info.duration)
 
+    # Mid/high-band percussive phase_flux calibration (in-phase anti-offbeat + anti-degradation gated)
+    phase_flux_note: Optional[str] = None
+    if (
+        features.phase_flux is not None
+        and verdict != "疑似变速"
+        and steady_pct >= 80.0
+        and best.alignment_ratio >= 3.5
+    ):
+        beat_period_ms = 60000.0 / max(1.0, best.snapped_bpm)
+        phase_offset_ms, phase_align, _ = _find_best_phase_and_alignment(
+            features.phase_flux, env_sr, best.snapped_bpm, bins=240
+        )
+        phase_offset_ms = phase_offset_ms % beat_period_ms
+        phase_p85_ms, phase_cov = _compute_beat_grid_jitter(
+            features.phase_flux, env_sr, best.snapped_bpm, phase_offset_ms
+        )
+        raw_diff_ms = abs(phase_offset_ms - best.offset_ms) % beat_period_ms
+        phase_diff_ms = min(raw_diff_ms, beat_period_ms - raw_diff_ms)
+        if (
+            phase_diff_ms <= min(25.0, beat_period_ms * 0.12)
+            and phase_align >= 3.5
+            and phase_cov >= 0.45
+            and phase_p85_ms < best.p85_ms
+        ):
+            old_p85 = best.p85_ms
+            old_offset = best.offset_ms
+            best.p85_ms = round(phase_p85_ms, 1)
+            best.offset_ms = round(phase_offset_ms, 1)
+            best.first_onset_diff_ms = round(features.first_sound_ms - best.offset_ms, 1)
+            best.beat_coverage = round(max(best.beat_coverage, phase_cov), 3)
+            signed_delta = (
+                ((best.offset_ms - old_offset + 0.5 * beat_period_ms) % beat_period_ms)
+                - 0.5 * beat_period_ms
+            )
+            phase_flux_note = (
+                f"中高频打击乐相位包络精细校准：p85 偏差 {old_p85:.1f} ms → {best.p85_ms:.1f} ms，"
+                f"偏移微调 {signed_delta:+.1f} ms（{old_offset:.1f} ms → {best.offset_ms:.1f} ms）。"
+            )
+
     # Lazy 1/16th-note syncopation p85 calibration:
     # Triggers only when full-band whole-beat p85 > 45ms on a high-confidence steady track.
     syncopated_p85_note: Optional[str] = None
@@ -590,6 +629,8 @@ def analyze_bpm_v1(features: OnsetFeatures, audio_info: AudioInfo) -> BpmAnalysi
     notes: list[str] = []
     if dotted_guard_note:
         notes.append(dotted_guard_note)
+    if phase_flux_note:
+        notes.append(phase_flux_note)
     if syncopated_p85_note:
         notes.append(syncopated_p85_note)
     notes.append(

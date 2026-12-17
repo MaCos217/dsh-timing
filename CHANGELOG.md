@@ -2,6 +2,16 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.6.2] - 2026-12-17
+
+### Added & Performance (Zero New Dependencies)
+- **常规曲中高频打击乐相位包络精细校准（`song_analyzer/hpss.py`、`song_analyzer/bpm_v1.py`）**：
+  - 在 `extract_onset_features()` 中零额外 STFT 开销复用 `diff_spec` 与 `f`，提取 `180–4000 Hz` 与 `>4000 Hz` 自适应尖峰并合成 `phase_flux` 写入 `OnsetFeatures.phase_flux`（默认 `None` 兼容既有单测）；
+  - 在 `analyze_bpm_v1()` 完成 `_build_timeline()` 后、既有 `sub16_p85_ms` 兜底前，新增带稳态门控（非 `疑似变速`、`steady_pct >= 80%`、`alignment_ratio >= 3.5`）、同相防反拍门控（循环相位差 `<= min(25 ms, 0.12 × beat_period)`）与防退化择优门控（`phase_align >= 3.5`、`phase_cov >= 0.45` 且 `phase_p85_ms < best.p85_ms`）的 `p85_ms`/`offset_ms` 精细校准，确保 `osu_tp` 与 `v2` 恒速导出严格一致。
+- **高速曲零损提速（`song_analyzer/high_bpm.py`、`song_analyzer/cli.py`）**：
+  - `_phase_fold_stats()` 将 `np.add.at` 替换为等价 C 级 `np.bincount`，新增 `sharpness_only=False` 参数在 25 步长基线精调网格搜索中跳过冗余 `fill_rate` 与 `find_peaks`/`p85_ms` 计算，并用 `scipy.ndimage.maximum_filter1d` 向量化 `fill_rate` 逐拍循环（与原逐拍逻辑严格等价）；
+  - `run_analysis_ex()` 在 `auto_high_bpm and enable_v2` 时于 `load_audio()` 后立即执行 `probe_midband_modulation()`：若 `mid_top_bpm >= 900.0` 直接跳入 500 Hz `high_precision=True` 混合管线，消除白跑 250 Hz `extract_onset_features` 与 `analyze_variable_tempo_v2` 的重复计算。
+
 ## [1.6.1] - 2026-12-17
 
 ### Fixed

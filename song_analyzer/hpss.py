@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 import numpy as np
 from scipy.ndimage import median_filter, uniform_filter1d
 from scipy.signal import butter, sosfiltfilt, stft
@@ -17,6 +18,7 @@ class OnsetFeatures:
     combined_onset: np.ndarray     # High-contrast onset curve for tempo & offset
     first_sound_ms: float          # First significant audible transient (ms)
     waveform_peaks: list[float]    # Downsampled waveform amplitude for visualization
+    phase_flux: Optional[np.ndarray] = None  # Mid/high-band percussive transient flux (180Hz+) for phase calibration
 
 
 def _normalize(x: np.ndarray) -> np.ndarray:
@@ -146,6 +148,25 @@ def extract_onset_features(
     perc_interp = np.interp(t_env, t_aligned, raw_flux)
     perc_flux = _normalize(_local_adaptive_threshold(perc_interp, int(0.16 * env_sr)))
 
+    # Mid/high-band percussive phase flux (reusing diff_spec & f with zero extra STFT/roll)
+    mid_mask = (f >= 180.0) & (f <= 4000.0)
+    high_mask = f > 4000.0
+    raw_mid = (
+        np.concatenate([[0.0], np.sum(diff_spec[mid_mask], axis=0).astype(np.float64)])
+        if np.any(mid_mask)
+        else np.zeros_like(raw_flux)
+    )
+    raw_high = (
+        np.concatenate([[0.0], np.sum(diff_spec[high_mask], axis=0).astype(np.float64)])
+        if np.any(high_mask)
+        else np.zeros_like(raw_flux)
+    )
+    mid_interp = np.interp(t_env, t_aligned, raw_mid)
+    high_interp = np.interp(t_env, t_aligned, raw_high)
+    mid_flux = _normalize(_local_adaptive_threshold(mid_interp, int(0.16 * env_sr)))
+    high_flux = _normalize(_local_adaptive_threshold(high_interp, int(0.16 * env_sr)))
+    phase_flux = _normalize(mid_flux + 0.5 * high_flux)
+
     # 3. Combined onset: prioritize sharp perc_flux (zero sub-tail lag) + subtle kick reinforcement
     combined = _normalize(0.75 * perc_flux + 0.25 * kick_onset)
 
@@ -167,4 +188,5 @@ def extract_onset_features(
         combined_onset=combined,
         first_sound_ms=first_sound_ms,
         waveform_peaks=waveform_peaks,
+        phase_flux=phase_flux,
     )
