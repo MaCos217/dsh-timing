@@ -416,7 +416,9 @@ def run_high_bpm_analysis(
 ]:
     """Run dedicated 200–3000 BPM high-BPM engine and fuse >= 300 BPM segments into regular V2 base."""
     audio, sr, info = load_audio(audio_path, target_sr=44100)
-    features = extract_onset_features(audio, sr, target_env_sr=500.0)
+    audio_22k = audio[::2] if sr > 26000 else audio
+    sr_22k = sr // 2 if sr > 26000 else sr
+    features = extract_onset_features(audio_22k, sr_22k, target_env_sr=250.0)
     v1 = analyze_bpm_v1(features, info)
     base_v2 = analyze_variable_tempo_v2(features, info)
     dual_envs = compute_dual_band_envelopes(audio, sr=sr)
@@ -437,11 +439,11 @@ def run_high_bpm_analysis(
     )
     _reconcile_steady_octave_v2(v1, v2)
     v3 = (
-        analyze_style_v3(audio, sr, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
+        analyze_style_v3(audio_22k, sr_22k, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
         if enable_v3
         else None
     )
-    v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio, sr=sr) if enable_v4 else None
+    v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio_22k, sr=sr_22k) if enable_v4 else None
     quality = analyze_audio_quality(audio, sr, info)
 
     if html_out:
@@ -505,7 +507,9 @@ def run_analysis_ex(
         }
 
     audio, sr, info = load_audio(audio_path, target_sr=44100)
-    features = extract_onset_features(audio, sr, target_env_sr=500.0)
+    audio_22k = audio[::2] if sr > 26000 else audio
+    sr_22k = sr // 2 if sr > 26000 else sr
+    features = extract_onset_features(audio_22k, sr_22k, target_env_sr=250.0)
     v1 = analyze_bpm_v1(features, info)
     v2 = analyze_variable_tempo_v2(features, info) if enable_v2 else None
 
@@ -541,7 +545,7 @@ def run_analysis_ex(
             # Run V4 once; upgrade if V4 detects real Extratone pulses (>=950 BPM),
             # or if probe is in the 700–900 BPM buffer zone with low V1 confidence.
             # Intercept short EDM pre-drop 32nd-note snare rolls (×4 / ×8 of a high-confidence steady V1 BPM).
-            v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio, sr=sr) if enable_v4 else None
+            v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio_22k, sr=sr_22k) if enable_v4 else None
             has_extratone = bool(v4 and v4.extratone_sections)
             in_buffer_low_conf = (probe_mid_top_bpm >= 700.0) and (v1.confidence == "低")
 
@@ -584,12 +588,12 @@ def run_analysis_ex(
     if reconciled and v4 is not None:
         v4.chart_exports = _build_chart_exports(v1, v2, v4.meter_numerator)
     v3 = (
-        analyze_style_v3(audio, sr, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
+        analyze_style_v3(audio_22k, sr_22k, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
         if enable_v3
         else None
     )
     if v4 is None and enable_v4:
-        v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio, sr=sr)
+        v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio_22k, sr=sr_22k)
     quality = analyze_audio_quality(audio, sr, info)
 
     if html_out:

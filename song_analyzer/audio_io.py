@@ -198,8 +198,8 @@ def _decode_with_av(path: str, target_sr: int) -> np.ndarray:
         _collect(resampler.resample(None))
 
     if not chunks:
-        return np.zeros(0, dtype=np.float64)
-    return np.concatenate(chunks).astype(np.float64)
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks).astype(np.float32)
 
 
 def _probe_with_soundfile(path: str) -> AudioInfo:
@@ -344,13 +344,13 @@ def _decode_with_soundfile(path: str, target_sr: int) -> np.ndarray:
     import soundfile as sf  # Lazy import so DLL/policy errors never block startup
 
     with open(path, "rb") as f:
-        data, orig_sr = sf.read(f, dtype="float64", always_2d=True)
-    y = np.mean(data, axis=1, dtype=np.float64)
+        data, orig_sr = sf.read(f, dtype="float32", always_2d=True)
+    y = np.mean(data, axis=1, dtype=np.float32)
     if int(orig_sr) != int(target_sr) and y.size > 0:
         g = math.gcd(int(target_sr), int(orig_sr))
         up = int(target_sr) // g
         down = int(orig_sr) // g
-        y = resample_poly(y, up, down).astype(np.float64)
+        y = resample_poly(y, up, down).astype(np.float32)
     return y
 
 
@@ -376,7 +376,7 @@ def _decode_with_miniaudio(path: str, target_sr: int) -> np.ndarray:
             nchannels=1,
             sample_rate=target_sr,
         )
-    return np.asarray(decoded.samples, dtype=np.float32).astype(np.float64)
+    return np.asarray(decoded.samples, dtype=np.float32)
 
 
 def _decode_with_ffmpeg(path: str, target_sr: int, miniaudio_err: Optional[Exception] = None) -> np.ndarray:
@@ -399,7 +399,7 @@ def _decode_with_ffmpeg(path: str, target_sr: int, miniaudio_err: Optional[Excep
         stderr_txt = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
         ma_part = f"；miniaudio 报错：{miniaudio_err}" if miniaudio_err else ""
         raise RuntimeError(f"ffmpeg 回退解码失败（{os.path.basename(path)}）：{stderr_txt or exc}{ma_part}") from exc
-    return np.frombuffer(proc.stdout, dtype=np.float32).astype(np.float64)
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
 def load_audio(path: str, target_sr: int = 22050) -> tuple[np.ndarray, int, AudioInfo]:
@@ -434,9 +434,10 @@ def load_audio(path: str, target_sr: int = 22050) -> tuple[np.ndarray, int, Audi
     if audio.size == 0:
         raise ValueError(f"解码后的音频为空: {path}")
 
-    peak = np.max(np.abs(audio))
-    if peak > 0:
-        audio = audio / peak
+    audio = np.asarray(audio, dtype=np.float32)
+    peak = float(np.max(np.abs(audio)))
+    if peak > 0.0:
+        audio = audio / np.float32(peak)
 
     # Update exact decoded duration
     info.duration = round(len(audio) / float(target_sr), 4)

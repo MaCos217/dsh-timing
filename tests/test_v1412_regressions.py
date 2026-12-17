@@ -31,12 +31,12 @@ def _make_pulse_env(env_sr: float, dur: float, bpm: float, amp: float = 1.0, wid
 
 
 class TestV1412Regressions(unittest.TestCase):
-    def test_version_1_4_12(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.4.12")
+    def test_version_1_5_0(self) -> None:
+        self.assertEqual(song_analyzer.__version__, "1.5.0")
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.4.12")
+        self.assertEqual(pkg["version"], "1.5.0")
 
     def test_dotted_eighth_4_to_3_kick_guard_picks_128_over_170_67(self) -> None:
         # Simulate Cheerio!-style 128 BPM EDM:

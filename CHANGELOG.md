@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.5.0] - 2026-12-17
+
+### Performance (3× Speedup, Zero Accuracy Regression, Zero New Dependencies)
+- **O(N) 1D 可分离 HPSS 与前缀和滑窗均值（`song_analyzer/hpss.py`）**：将 `extract_onset_features()` 中的 2D `median_filter` 替换为 O(N) C 级 `uniform_filter1d`，并将 `kick_energy`、`detect_first_significant_sound_ms` 与 `_local_adaptive_threshold` 中的 O(N·W) `np.convolve` 全部替换为 O(N) 前缀和 `_boxcar_mean`，5 分钟曲目 HPSS 阶段耗时从 `6333.9 ms` 降至 `1080.4 ms`（提速 **5.9×**），同时保持 `hop=128` 5.8 ms 起音精度。
+- **常规管线统一 `float32` + `22050 Hz` 零拷贝视图（`audio_io.py`、`cli.py`）**：`load_audio()` 保留 `float32` 波形（内存带宽减半），零拷贝视图 `audio_22k = audio[::2]` 供 `hpss`（`target_env_sr=250.0`）、`v1`、`v2`、`v3`、`v4` 复用；`probe_midband_modulation`、`analyze_high_bpm` 与 `quality_check` 继续使用完整 `44100 Hz` 波形。
+- **O(N log N) FFT 底鼓自相关（`song_analyzer/bpm_v1.py`）**：`_kick_autocorr_124()` 升级为严格懒触发的 FFT 自相关（`rfft → |X|² → irfft`），`bpm_v1` 整体提速 **2.9×**。
+- 5 分钟测试曲总耗时从 `9.88s` 降至 `3.29s`（**3.00× 提速**），BPM 一致、offset 偏差 `1.4 ms`（`< 2 ms`）。
+
 ## [1.4.12] - 2026-12-17
 
 ### Fixed

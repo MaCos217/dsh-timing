@@ -79,35 +79,49 @@ class BpmAnalysisResult:
         }
 
 
-def _kick_autocorr_124(kick_onset: np.ndarray, env_sr: float, bpm: float) -> tuple[float, float]:
-    """Compute normalized autocorrelation at 1-beat, 2-beat, and 4-beat lags on low-frequency kick onset."""
+def _fft_autocorr_normalized(x: np.ndarray) -> np.ndarray:
+    """O(N log N) normalized autocorrelation via rfft -> |X|^2 -> irfft."""
+    n = len(x)
+    if n < 32:
+        return np.zeros(0, dtype=np.float64)
+    xc = np.asarray(x, dtype=np.float64) - float(np.mean(x))
+    denom = float(np.dot(xc, xc))
+    if denom <= 1e-12:
+        return np.zeros(n, dtype=np.float64)
+    n_fft = 1 << (2 * n - 1).bit_length()
+    spec = np.fft.rfft(xc, n=n_fft)
+    ac = np.fft.irfft(spec * np.conj(spec), n=n_fft)[:n]
+    return ac / denom
+
+
+def _kick_autocorr_124(
+    kick_onset: np.ndarray,
+    env_sr: float,
+    bpm: float,
+    ac_curve: Optional[np.ndarray] = None,
+) -> tuple[float, float]:
+    """Compute normalized autocorrelation at 1-beat, 2-beat, and 4-beat lags via O(N log N) FFT."""
     n = len(kick_onset)
     if n < 32 or bpm <= 0.0:
         return 0.0, 0.0
-    x = kick_onset - float(np.mean(kick_onset))
-    denom = float(np.dot(x, x))
-    if denom <= 1e-12:
-        return 0.0, 0.0
-
     lag1 = int(round(env_sr * 60.0 / bpm))
     if lag1 <= 0 or lag1 >= n // 2:
         return 0.0, 0.0
 
+    ac = ac_curve if ac_curve is not None else _fft_autocorr_normalized(kick_onset)
+    if ac.size <= lag1:
+        return 0.0, 0.0
+
     def _peak_lag(target_lag: int, tol: int) -> float:
-        if target_lag >= n:
+        if target_lag >= ac.size:
             return 0.0
-        best_v = -1.0
-        for dl in range(-tol, tol + 1):
-            l = target_lag + dl
-            if 0 < l < n:
-                val = float(np.dot(x[:-l], x[l:])) / denom
-                if val > best_v:
-                    best_v = val
-        return max(0.0, best_v)
+        lo = max(1, target_lag - tol)
+        hi = min(ac.size, target_lag + tol + 1)
+        return max(0.0, float(np.max(ac[lo:hi])))
 
     ac1 = _peak_lag(lag1, 1)
-    ac2 = _peak_lag(lag1 * 2, 2) if lag1 * 2 < n else ac1
-    ac4 = _peak_lag(lag1 * 4, 3) if lag1 * 4 < n else ac2
+    ac2 = _peak_lag(lag1 * 2, 2) if lag1 * 2 < ac.size else ac1
+    ac4 = _peak_lag(lag1 * 4, 3) if lag1 * 4 < ac.size else ac2
     return ac1, (ac1 + ac2 + ac4) / 3.0
 
 
@@ -508,8 +522,9 @@ def analyze_bpm_v1(features: OnsetFeatures, audio_info: AudioInfo) -> BpmAnalysi
             None,
         )
         if sub_partner is not None:
-            sub_1, sub_mean = _kick_autocorr_124(features.kick_onset, env_sr, sub_partner.bpm)
-            hi_1, hi_mean = _kick_autocorr_124(features.kick_onset, env_sr, best.bpm)
+            kick_ac = _fft_autocorr_normalized(features.kick_onset)
+            sub_1, sub_mean = _kick_autocorr_124(features.kick_onset, env_sr, sub_partner.bpm, ac_curve=kick_ac)
+            hi_1, hi_mean = _kick_autocorr_124(features.kick_onset, env_sr, best.bpm, ac_curve=kick_ac)
             if sub_1 >= 0.08 and sub_1 >= hi_1 * 1.25 and sub_mean >= hi_mean * 1.15:
                 old_best = best
                 best = sub_partner
