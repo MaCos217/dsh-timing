@@ -289,6 +289,74 @@ def _compute_beat_grid_jitter(
     return p85_ms, coverage
 
 
+def _compute_nearest_peak_jitter(
+    env: np.ndarray, env_sr: float, bpm: float, offset_ms: float
+) -> tuple[float, float]:
+    """
+    Evaluate grid-to-onset timing jitter (p85_ms) and hit_rate by matching each theoretical beat line
+    to the NEAREST valid transient peak (rather than the loudest peak in ±25% beat), preventing
+    louder 1/16th syncopations (marimba/synth/snare) from hijacking true downbeat timing errors.
+    """
+    if env.size < 20 or bpm <= 0.0 or env_sr <= 0.0:
+        return 50.0, 0.0
+
+    nz = env[env > 0]
+    if nz.size < 20:
+        return 50.0, 0.0
+
+    sig_thresh = float(np.percentile(nz, 55))
+    min_dist = max(1, int(round(0.035 * env_sr)))
+    peaks, _ = find_peaks(env, height=sig_thresh, distance=min_dist)
+    if peaks.size < 8:
+        return 50.0, 0.0
+
+    # Vectorized 3-point parabolic sub-frame peak refinement
+    n_env = len(env)
+    p_idx = peaks.astype(np.int64)
+    interior = (p_idx > 0) & (p_idx < n_env - 1)
+    delta = np.zeros(peaks.size, dtype=np.float64)
+    if np.any(interior):
+        pi = p_idx[interior]
+        y0 = env[pi - 1]
+        y1 = env[pi]
+        y2 = env[pi + 1]
+        denom = y0 - 2.0 * y1 + y2
+        safe_denom = np.where(np.abs(denom) > 1e-12, denom, 1.0)
+        d = np.where(np.abs(denom) > 1e-12, 0.5 * (y0 - y2) / safe_denom, 0.0)
+        delta[interior] = np.clip(d, -0.5, 0.5)
+    peak_times = (p_idx.astype(np.float64) + delta) / float(env_sr)
+
+    period_sec = 60.0 / bpm
+    duration = n_env / float(env_sr)
+    offset_sec = offset_ms / 1000.0
+    n_beats = int((duration - offset_sec) / period_sec)
+    if n_beats < 8:
+        return 50.0, 0.0
+
+    beat_times = offset_sec + np.arange(n_beats, dtype=np.float64) * period_sec
+    max_win = min(0.12, period_sec * 0.25)
+
+    idx_r = np.searchsorted(peak_times, beat_times, side="left")
+    idx_l = np.clip(idx_r - 1, 0, peak_times.size - 1)
+    idx_r_c = np.clip(idx_r, 0, peak_times.size - 1)
+    nearest_dist = np.minimum(
+        np.abs(peak_times[idx_l] - beat_times),
+        np.abs(peak_times[idx_r_c] - beat_times),
+    )
+
+    in_win = nearest_dist <= max_win
+    matched_ms = nearest_dist[in_win] * 1000.0
+    if matched_ms.size < 8:
+        return 50.0, 0.0
+
+    hit_rate = float(np.count_nonzero(matched_ms <= 25.0)) / float(matched_ms.size)
+    if hit_rate < 0.35:
+        return 50.0, 0.0
+
+    p85_ms = float(np.percentile(matched_ms, 85))
+    return p85_ms, hit_rate
+
+
 def _refine_bpm_and_metrics(
     perc_flux: np.ndarray,
     onset: np.ndarray,
@@ -569,7 +637,7 @@ def analyze_bpm_v1(features: OnsetFeatures, audio_info: AudioInfo) -> BpmAnalysi
             features.phase_flux, env_sr, best.snapped_bpm, bins=240
         )
         phase_offset_ms = phase_offset_ms % beat_period_ms
-        phase_p85_ms, phase_cov = _compute_beat_grid_jitter(
+        phase_p85_ms, phase_cov = _compute_nearest_peak_jitter(
             features.phase_flux, env_sr, best.snapped_bpm, phase_offset_ms
         )
         raw_diff_ms = abs(phase_offset_ms - best.offset_ms) % beat_period_ms

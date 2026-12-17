@@ -34,6 +34,45 @@ from .tempo_v2 import TempoSegment, TimingPoint, VariableTempoResult, tag_same_p
 HIGH_BPM_HOP = 32
 HIGH_BPM_DEFAULT_SR = 44100
 DEFAULT_WIN_NFFT = 16384
+_HANN_CACHE: dict[int, np.ndarray] = {}
+
+
+def _get_hann(n: int) -> np.ndarray:
+    w = _HANN_CACHE.get(n)
+    if w is None:
+        w = np.hanning(n)
+        if len(_HANN_CACHE) < 16:
+            _HANN_CACHE[n] = w
+    return w
+
+
+def _fast_median_1d(a: np.ndarray) -> float:
+    """Bit-identical to float(np.median(a)) for 1D arrays without _ureduce dispatch overhead."""
+    n = a.size
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    if n & 1:
+        return float(np.partition(a, mid)[mid])
+    p = np.partition(a, (mid - 1, mid))
+    return 0.5 * (float(p[mid - 1]) + float(p[mid]))
+
+
+def _fast_p99_1d(a: np.ndarray) -> float:
+    """Bit-identical to float(np.percentile(a, 99)) for 1D arrays without _ureduce dispatch overhead."""
+    n = a.size
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(a[0])
+    pos = 0.99 * (n - 1)
+    lo = int(pos)
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    if lo == hi:
+        return float(np.partition(a, lo)[lo])
+    p = np.partition(a, (lo, hi))
+    return float(p[lo]) + frac * (float(p[hi]) - float(p[lo]))
 
 
 @dataclass
@@ -374,7 +413,7 @@ def _estimate_window_bpm(
     if n < 32:
         return 0.0, 0.0, False
 
-    x = (seg - float(np.mean(seg))) * np.hanning(n)
+    x = (seg - float(np.mean(seg))) * _get_hann(n)
     fft_len = max(n_fft, 1 << int(math.ceil(math.log2(max(2, n * 2)))))
     mag = np.abs(np.fft.rfft(x, n=fft_len))
     df = env_sr / float(fft_len)
@@ -388,7 +427,7 @@ def _estimate_window_bpm(
 
     band_mag = mag[i_lo : i_hi + 1]
     band_len = len(band_mag)
-    global_noise_floor = float(np.median(band_mag)) + 1e-12
+    global_noise_floor = _fast_median_1d(band_mag) + 1e-12
 
     # Split [min_bpm, max_bpm] into BAND_COUNT=4 equal sub-bands and take min(local_median, global_median)
     # so 2000+ BPM high-frequency roll-off is not penalized while 900-1600 BPM bands are never over-penalized.
@@ -399,7 +438,7 @@ def _estimate_window_bpm(
         s_i = int(edges[b_idx])
         e_i = int(edges[b_idx + 1])
         if e_i > s_i:
-            local_med = float(np.median(mag[s_i:e_i])) + 1e-12
+            local_med = _fast_median_1d(mag[s_i:e_i]) + 1e-12
             sub_floors.append(min(local_med, global_noise_floor))
         else:
             sub_floors.append(global_noise_floor)
@@ -487,7 +526,7 @@ def _is_percussive_window(
         diff_rms = float(np.sqrt(np.mean(diff_seg * diff_seg)))
         if global_diff_rms > 1e-12 and diff_rms < global_diff_rms * 0.30:
             return False
-        diff_crest = float(np.percentile(diff_seg, 99)) / (diff_rms + 1e-12)
+        diff_crest = _fast_p99_1d(diff_seg) / (diff_rms + 1e-12)
         if diff_crest < 2.80:
             return False
         if rms_seg is not None and len(rms_seg) == len(mod_seg):
@@ -496,7 +535,7 @@ def _is_percussive_window(
             if rms_mod_depth < 0.35:
                 return False
     else:
-        mod_crest = float(np.percentile(mod_seg, 99)) / (mod_rms + 1e-12)
+        mod_crest = _fast_p99_1d(mod_seg) / (mod_rms + 1e-12)
         if mod_crest < 2.40:
             return False
 

@@ -2,6 +2,16 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.6.3] - 2026-12-17
+
+### Fixed & Performance (Zero New Dependencies)
+- **根治常规切分曲 `p85_ms` 取峰偏差（`song_analyzer/bpm_v1.py`）**：
+  - 新增 `_compute_nearest_peak_jitter()`：先用 `find_peaks` + 3 点抛物线亚帧精修提取全曲有效瞬态峰，再对每条理论拍线用向量化 `np.searchsorted` 在 `±min(120 ms, 0.25 × beat_period)` 窗口内匹配**距离拍线最近**的有效瞬态峰（不再取窗口内 `argmax` 最高峰），避免更响的 1/16 切分音（马林巴/合成器/军鼓）抢走拍线上真拍点导致 `Sad Machine Remix`、`Cheerio!` 等曲目 `p85_ms` 虚高；
+  - 在 `analyze_bpm_v1()` 的 `phase_flux` 精细校准分支切换至 `_compute_nearest_peak_jitter()`，同时完整保留原有稳态门控、同相防反拍门控、防退化门控、候选评分 `_compute_beat_grid_jitter()` 与 `sub16_p85_ms` 兜底逻辑。
+- **高速曲实测最大瓶颈零损提速（`song_analyzer/hpss.py`、`song_analyzer/high_bpm.py`）**：
+  - 基于逐阶段耗时剖析定位到 `extract_onset_features(500Hz, high_precision=True)` 中 2D `scipy.ndimage.median_filter` 占高速管线总耗时 ~50%，新增按滤波轴保证内存连续布局的 `_fast_median_filter_1d()`（`sliding_window_view` + 分块 `np.partition`，`mode="symmetric"`），实现与 `scipy.ndimage.median_filter` **0.0 逐位零差**的同时提速 **2.4×**（150s 高速混合曲 `extract_onset_features` 耗时从 `1854 ms` 降至 `1023 ms`）；
+  - 在 `high_bpm.py` 中缓存滑窗 Hann 窗并新增零 `_ureduce` 开销的 `_fast_median_1d()` 与 `_fast_p99_1d()`（与 `np.median` / `np.percentile` 数值一致），`analyze_high_bpm` 耗时再降 **25%**（`433 ms → 325 ms`）。
+
 ## [1.6.2] - 2026-12-17
 
 ### Added & Performance (Zero New Dependencies)

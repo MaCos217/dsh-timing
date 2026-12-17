@@ -134,11 +134,10 @@ def _reference_phase_fold_stats(
 
 class TestV162Regressions(unittest.TestCase):
     def test_version_1_6_2_sync(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.6.2")
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.6.2")
+        self.assertEqual(song_analyzer.__version__, pkg["version"])
 
     def test_steady_track_with_low_tail_calibrates_via_phase_flux_to_high_confidence(self) -> None:
         # Regular 128 BPM steady track where full-band perc_flux is smeared by low-end tail/jitter (~18ms p85 -> 中),
