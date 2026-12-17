@@ -304,7 +304,7 @@ def _compute_nearest_peak_jitter(
     if nz.size < 20:
         return 50.0, 0.0
 
-    sig_thresh = float(np.percentile(nz, 55))
+    sig_thresh = float(np.percentile(nz, 70))
     min_dist = max(1, int(round(0.035 * env_sr)))
     peaks, _ = find_peaks(env, height=sig_thresh, distance=min_dist)
     if peaks.size < 8:
@@ -339,21 +339,24 @@ def _compute_nearest_peak_jitter(
     idx_r = np.searchsorted(peak_times, beat_times, side="left")
     idx_l = np.clip(idx_r - 1, 0, peak_times.size - 1)
     idx_r_c = np.clip(idx_r, 0, peak_times.size - 1)
-    nearest_dist = np.minimum(
-        np.abs(peak_times[idx_l] - beat_times),
-        np.abs(peak_times[idx_r_c] - beat_times),
-    )
+    dl = peak_times[idx_l] - beat_times
+    dr = peak_times[idx_r_c] - beat_times
+    signed_dist = np.where(np.abs(dl) <= np.abs(dr), dl, dr)
 
-    in_win = nearest_dist <= max_win
-    matched_ms = nearest_dist[in_win] * 1000.0
-    if matched_ms.size < 8:
+    in_win = np.abs(signed_dist) <= max_win
+    signed_ms = signed_dist[in_win] * 1000.0
+    if signed_ms.size < 8:
         return 50.0, 0.0
 
-    hit_rate = float(np.count_nonzero(matched_ms <= 25.0)) / float(matched_ms.size)
+    # Remove positive systematic rise-edge (45%) -> peak-top (100%) offset bias, clamped to [0, 12] ms
+    bias_ms = float(np.clip(np.median(signed_ms), 0.0, 12.0))
+    corrected_abs_ms = np.abs(signed_ms - bias_ms)
+
+    hit_rate = float(np.count_nonzero(corrected_abs_ms <= 25.0)) / float(corrected_abs_ms.size)
     if hit_rate < 0.35:
         return 50.0, 0.0
 
-    p85_ms = float(np.percentile(matched_ms, 85))
+    p85_ms = float(np.percentile(corrected_abs_ms, 85))
     return p85_ms, hit_rate
 
 

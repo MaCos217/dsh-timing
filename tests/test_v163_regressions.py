@@ -54,12 +54,12 @@ def _make_audio_info(filename: str, duration: float, sr: int = 44100) -> AudioIn
 
 
 class TestV163Regressions(unittest.TestCase):
-    def test_version_1_6_3_sync(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.6.3")
+    def test_version_1_6_4_sync(self) -> None:
+        self.assertEqual(song_analyzer.__version__, "1.6.4")
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.6.3")
+        self.assertEqual(pkg["version"], "1.6.4")
 
     def test_steady_beats_with_louder_16th_syncopation_calibrated_by_nearest_peak_jitter(self) -> None:
         # Simulates Sad Machine Remix / Cheerio!:
@@ -224,6 +224,40 @@ class TestV163Regressions(unittest.TestCase):
         self.assertEqual(_fast_median_1d(vec_even), float(np.median(vec_even)))
         self.assertAlmostEqual(_fast_p99_1d(vec_odd), float(np.percentile(vec_odd, 99)), places=12)
         self.assertAlmostEqual(_fast_p99_1d(vec_even), float(np.percentile(vec_even, 99)), places=12)
+
+    def test_nearest_peak_jitter_removes_6ms_rising_edge_to_peak_bias(self) -> None:
+        # Steady peaks systematically +6 ms after the 45% rising-edge offset_ms (with ~1 ms true jitter):
+        # clamped bias_ms (~6 ms in [0, 12]) must remove the systematic offset so p85_ms reflects true jitter (< 3 ms).
+        env_sr = 250.0
+        dur = 30.0
+        n = int(round(dur * env_sr))
+        period = 60.0 / 128.0
+        offset_sec = 0.250
+        rng = np.random.default_rng(164)
+        beat_times = np.arange(offset_sec, dur - 0.5, period)
+        # Peaks sit at +6ms systematic attack-to-peak lag + tiny +-1ms jitter
+        peak_times = beat_times + 0.006 + rng.uniform(-0.001, 0.001, size=len(beat_times))
+        env = np.zeros(n, dtype=np.float64)
+        _add_pulses(env, env_sr, peak_times, amp=1.0, width_ms=6.0)
+
+        p85_ms, hit_rate = _compute_nearest_peak_jitter(env, env_sr, 128.0, offset_sec * 1000.0)
+        self.assertLess(p85_ms, 3.0, f"Expected bias-corrected p85_ms < 3.0ms, got {p85_ms}")
+        self.assertGreaterEqual(hit_rate, 0.95)
+
+    def test_nearest_peak_jitter_clamps_bias_at_12ms_and_exposes_30ms_misalignment(self) -> None:
+        # Large +30 ms phase misalignment: bias_ms is clamped at <= 12 ms, leaving >= 16 ms residual error
+        # so true phase error is never masked.
+        env_sr = 250.0
+        dur = 30.0
+        n = int(round(dur * env_sr))
+        period = 60.0 / 128.0
+        offset_sec = 0.250
+        beat_times = np.arange(offset_sec, dur - 0.5, period)
+        env = np.zeros(n, dtype=np.float64)
+        _add_pulses(env, env_sr, beat_times + 0.030, amp=1.0, width_ms=6.0)
+
+        p85_ms, _ = _compute_nearest_peak_jitter(env, env_sr, 128.0, offset_sec * 1000.0)
+        self.assertGreaterEqual(p85_ms, 15.0, f"30ms misalignment should not be masked by 12ms bias clamp, got {p85_ms}")
 
 
 if __name__ == "__main__":

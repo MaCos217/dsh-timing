@@ -2,6 +2,13 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.6.4] - 2026-12-18
+
+### Fixed
+- **精修 `_compute_nearest_peak_jitter()` 瞬态峰门限与上升沿-峰顶系统偏置消除（`song_analyzer/bpm_v1.py`）**：
+  - 将有效瞬态峰阈值从 `np.percentile(nz, 55)` 提高至 `np.percentile(nz, 70)`，滤除间奏弱毛刺并拉大错速曲 `p85` 区分度；
+  - 保留带符号最近峰偏差 `signed_ms`，计算“45% 上升沿 → 100% 峰顶”正向系统偏置并钳位至 `[0.0, 12.0] ms`（`bias_ms = clip(median(signed_ms), 0.0, 12.0)`），以 `abs(signed_ms - bias_ms)` 测算 `hit_rate` 与 `p85_ms`；严格保持 `offset_ms` 原 45% 上升沿红线位置不变。
+
 ## [1.6.3] - 2026-12-17
 
 ### Fixed & Performance (Zero New Dependencies)
