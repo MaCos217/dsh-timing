@@ -1,9 +1,10 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { accessSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
@@ -410,6 +411,157 @@ async function decodeOggToTempWav(audioPath) {
   }
 }
 
+function oggHasTheoraStream(audioPath) {
+  let fd = null
+  try {
+    fd = openSync(audioPath, 'r')
+    const head = Buffer.allocUnsafe(4096)
+    const bytesRead = readSync(fd, head, 0, 4096, 0)
+    if (bytesRead <= 0) return false
+    const slice = head.subarray(0, bytesRead)
+    return slice.includes(Buffer.from('theora')) || slice.toString('latin1').toLowerCase().includes('theora')
+  } catch {
+    return false
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+const WORKER_IDLE_MS = 5 * 60 * 1000
+const WORKER_TASK_TIMEOUT_MS = 180_000
+let workerProc = null
+let workerRl = null
+let workerIdleTimer = null
+let workerExitHookRegistered = false
+let workerQueue = Promise.resolve()
+
+export function stopPersistentWorker() {
+  if (workerIdleTimer) {
+    clearTimeout(workerIdleTimer)
+    workerIdleTimer = null
+  }
+  if (workerRl) {
+    try {
+      workerRl.close()
+    } catch {
+      // ignore
+    }
+    workerRl = null
+  }
+  if (workerProc) {
+    try {
+      workerProc.kill()
+    } catch {
+      // ignore
+    }
+    workerProc = null
+  }
+}
+
+function resetWorkerIdleTimer() {
+  if (workerIdleTimer) clearTimeout(workerIdleTimer)
+  workerIdleTimer = setTimeout(() => {
+    stopPersistentWorker()
+  }, WORKER_IDLE_MS)
+  workerIdleTimer.unref?.()
+}
+
+function ensurePersistentWorker(bin, prefix) {
+  if (workerProc && !workerProc.killed && workerProc.exitCode === null) {
+    return { proc: workerProc, rl: workerRl }
+  }
+  stopPersistentWorker()
+  const proc = spawn(bin, [...prefix, WRAPPER_SCRIPT, '--worker'], {
+    cwd: __dirname,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+  })
+  proc.unref?.()
+  const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity })
+  proc.once('exit', () => {
+    if (workerProc === proc) {
+      stopPersistentWorker()
+    }
+  })
+  if (!workerExitHookRegistered) {
+    workerExitHookRegistered = true
+    process.once('exit', stopPersistentWorker)
+  }
+  workerProc = proc
+  workerRl = rl
+  return { proc, rl }
+}
+
+function invokeWorkerOnce(bin, prefix, reqObj) {
+  const runTask = () => new Promise((resolve, reject) => {
+    let settled = false
+    let timer = null
+    const { proc, rl } = ensurePersistentWorker(bin, prefix)
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      rl.removeListener('line', onLine)
+      proc.removeListener('exit', onExit)
+      proc.removeListener('error', onError)
+    }
+
+    const onLine = (line) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resetWorkerIdleTimer()
+      resolve({ stdout: line, stderr: '' })
+    }
+
+    const onExit = (code, signal) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      stopPersistentWorker()
+      reject(new Error(`Python worker exited unexpectedly (code=${code}, signal=${signal})`))
+    }
+
+    const onError = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      stopPersistentWorker()
+      reject(err)
+    }
+
+    timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      cleanup()
+      stopPersistentWorker()
+      reject(new Error(`Python worker timed out after ${WORKER_TASK_TIMEOUT_MS}ms`))
+    }, WORKER_TASK_TIMEOUT_MS)
+
+    rl.once('line', onLine)
+    proc.once('exit', onExit)
+    proc.once('error', onError)
+
+    try {
+      proc.stdin.write(JSON.stringify(reqObj) + '\n')
+    } catch (err) {
+      onError(err)
+    }
+  })
+
+  const next = workerQueue.then(runTask, runTask)
+  workerQueue = next.catch(() => {})
+  return next
+}
+
 async function runPythonWrapper(audioPath, outputDir, { highBpm = false, autoHighBpm = true, minBpm, maxBpm } = {}) {
   const [bin, prefix] = await resolvePythonRuntime()
   const buildArgs = (targetAudio, targetOutDir) => {
@@ -431,14 +583,63 @@ async function runPythonWrapper(audioPath, outputDir, { highBpm = false, autoHig
     return scriptArgs
   }
 
+  const runTarget = async (targetAudio, targetOutDir) => {
+    const reqObj = {
+      audio_path: targetAudio,
+      output_dir: targetOutDir || null,
+      high_bpm: Boolean(highBpm),
+      auto_high_bpm: autoHighBpm !== false,
+      ...(minBpm !== undefined && minBpm !== null ? { min_bpm: Number(minBpm) } : {}),
+      ...(maxBpm !== undefined && maxBpm !== null ? { max_bpm: Number(maxBpm) } : {}),
+    }
+    try {
+      const res = await invokeWorkerOnce(bin, prefix, reqObj)
+      const parsed = JSON.parse(res.stdout)
+      if (parsed && parsed.ok === false) {
+        throw new Error(parsed.error || 'Worker analysis failed')
+      }
+      return res
+    } catch (workerErr) {
+      // If the worker returned a real analysis/decode error, propagate it so OGG fallback can handle it;
+      // only fall back to one-shot subprocess if the worker process itself crashed/timed out.
+      const msg = String(workerErr?.message || '')
+      if (!msg.includes('Python worker')) {
+        throw workerErr
+      }
+      return execFileAsync(bin, [...prefix, ...buildArgs(targetAudio, targetOutDir)], {
+        cwd: __dirname,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      })
+    }
+  }
+
+  const ext = path.extname(audioPath).toLowerCase()
+  const isOgg = ext === '.ogg' || ext === '.oga'
+
+  // Fast 4KB header pre-check: if OGG embeds a Theora video/cover stream, decode directly via WASM
+  // to avoid a doomed first miniaudio attempt.
+  if (isOgg && oggHasTheoraStream(audioPath)) {
+    let tmpDir = null
+    try {
+      const decoded = await decodeOggToTempWav(audioPath)
+      tmpDir = decoded.tmpDir
+      const effectiveOutDir = outputDir || path.dirname(audioPath)
+      return await runTarget(decoded.wavPath, effectiveOutDir)
+    } finally {
+      if (tmpDir) {
+        try {
+          rmSync(tmpDir, { recursive: true, force: true })
+        } catch {
+          // ignore temp cleanup error
+        }
+      }
+    }
+  }
+
   try {
-    return await execFileAsync(bin, [...prefix, ...buildArgs(audioPath, outputDir)], {
-      cwd: __dirname,
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-    })
+    return await runTarget(audioPath, outputDir)
   } catch (err) {
-    const ext = path.extname(audioPath).toLowerCase()
-    if (ext !== '.ogg' && ext !== '.oga') {
+    if (!isOgg) {
       throw err
     }
     // Pure-WASM fallback for non-standard / chained .ogg files (zero native DLLs, safe under Windows WDAC)
@@ -448,10 +649,7 @@ async function runPythonWrapper(audioPath, outputDir, { highBpm = false, autoHig
       const decoded = await decodeOggToTempWav(audioPath)
       tmpDir = decoded.tmpDir
       const effectiveOutDir = outputDir || path.dirname(audioPath)
-      return await execFileAsync(bin, [...prefix, ...buildArgs(decoded.wavPath, effectiveOutDir)], {
-        cwd: __dirname,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-      })
+      return await runTarget(decoded.wavPath, effectiveOutDir)
     } catch {
       throw err
     } finally {
@@ -613,7 +811,10 @@ async function formatToolResponse(parsed) {
 }
 
 export function apply(ctx) {
-  ctx.on?.('dispose', closePreviewServer)
+  ctx.on?.('dispose', () => {
+    closePreviewServer()
+    stopPersistentWorker()
+  })
 
   ctx.tools.register(defineTool({
     name: 'analyze_song',

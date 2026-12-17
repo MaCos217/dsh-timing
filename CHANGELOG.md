@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-timing` (`song_analyzer`) are documented in this file.
 
+## [1.6.0] - 2026-12-17
+
+### Added & Fixed (Zero New Dependencies)
+- **直接采用 1/16 细分格校准切分/反拍曲 `p85_ms` 与置信度（`song_analyzer/bpm_v1.py`）**：修复 `Cheerio!.ogg` 等 Melbourne Bounce 反拍贝斯曲目因 40–160 Hz 含反拍低音导致底鼓门控跳过的现象；当满足前置稳态门控（`p85_ms > 45.0`、`steady_coverage_pct >= 85.0`、`alignment_ratio >= 6.0` 且 `autocorr_strength >= 0.35` 或触发 4:3 反校验）且 `sub16_p85_ms < 25.0` 并小于 `(beat_period / 8.0) * 0.45` 时，直接以 `sub16_p85_ms` 更新 `p85_ms` 并恢复置信度为「高」。
+- **Node 侧常驻 Python 后台 Worker（`index.js`、`dsh_plugin/tool_wrapper.py`）**：新增 `--worker` 常驻 JSON-line 模式与单例 Worker 管理（请求排队串行、空闲 5 分钟自动回收、崩溃/超时自动回退一次性子进程、宿主退出自动清理无僵尸进程），消除每次调用 1.5–2.5 s Python 冷启动开销。
+- **Python 侧标准库多线程并行（`song_analyzer/cli.py`）**：使用 `concurrent.futures.ThreadPoolExecutor(max_workers=3)` 并行执行互不依赖的 `analyze_style_v3`、`analyze_rhythm_game_v4` 与 `analyze_audio_quality`。
+- **`.ogg` 4 KB 文件头轻量预检（`index.js`）**：检测到内嵌 `theora` 封面视频流时直接走内置 `@wasm-audio-decoders/ogg-vorbis` 解码为临时 WAV 送入常驻 Worker，跳过注定失败的首次 `miniaudio` 尝试。
+
 ## [1.5.2] - 2026-12-17
 
 ### Fixed

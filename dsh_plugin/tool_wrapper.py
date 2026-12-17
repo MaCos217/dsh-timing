@@ -207,15 +207,57 @@ def dsh_analyze_high_bpm(
     }
 
 
+def _run_worker_loop() -> int:
+    """Persistent stdin/stdout JSON-line worker mode to eliminate per-call Python cold startup."""
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            if req.get("cmd") == "ping":
+                resp = {"ok": True, "pong": True}
+            elif req.get("high_bpm"):
+                resp = dsh_analyze_high_bpm(
+                    req["audio_path"],
+                    req.get("output_dir"),
+                    min_bpm=float(req.get("min_bpm", 200.0)),
+                    max_bpm=float(req.get("max_bpm", 3000.0)),
+                )
+            else:
+                resp = dsh_analyze_song(
+                    req["audio_path"],
+                    req.get("output_dir"),
+                    auto_high_bpm=bool(req.get("auto_high_bpm", True)),
+                )
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="DSH Tool Wrapper for Song Analyzer")
-    parser.add_argument("audio_path", help="Audio file path")
+    parser.add_argument("audio_path", nargs="?", default=None, help="Audio file path")
     parser.add_argument("output_dir", nargs="?", default=None, help="Optional output directory")
+    parser.add_argument("--worker", action="store_true", help="Run as persistent JSON-line stdin/stdout worker")
     parser.add_argument("--high-bpm", action="store_true", help="Force 200–3000 BPM high-BPM engine")
     parser.add_argument("--no-auto-high-bpm", action="store_true", help="Disable auto high-BPM routing probe")
     parser.add_argument("--min-bpm", type=float, default=200.0, help="Min BPM for high-BPM search (default 200)")
     parser.add_argument("--max-bpm", type=float, default=3000.0, help="Max BPM for high-BPM search (default 3000)")
     args = parser.parse_args()
+
+    if args.worker:
+        sys.exit(_run_worker_loop())
+
+    if not args.audio_path:
+        parser.error("the following arguments are required: audio_path")
 
     if args.high_bpm:
         payload = dsh_analyze_high_bpm(

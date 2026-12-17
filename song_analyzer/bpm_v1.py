@@ -557,25 +557,27 @@ def analyze_bpm_v1(features: OnsetFeatures, audio_info: AudioInfo) -> BpmAnalysi
     timeline, verdict, steady_pct = _build_timeline(perc_flux, env_sr, best.snapped_bpm, audio_info.duration)
 
     # Lazy 1/16th-note syncopation p85 calibration:
-    # Only triggers when full-band whole-beat p85 > 45ms on a high-confidence steady track.
+    # Triggers only when full-band whole-beat p85 > 45ms on a high-confidence steady track.
     syncopated_p85_note: Optional[str] = None
     syncopated_calibrated = False
-    if best.p85_ms > 45.0 and steady_pct >= 85.0 and best.alignment_ratio >= 6.0 and features.kick_onset.size >= 32:
+    if (
+        best.p85_ms > 45.0
+        and steady_pct >= 85.0
+        and best.alignment_ratio >= 6.0
+        and (best.autocorr_strength >= 0.35 or dotted_guard_note is not None)
+    ):
         sub16_p85_ms = _compute_sub16_grid_p85_ms(perc_flux, env_sr, best.snapped_bpm, best.offset_ms)
-        if sub16_p85_ms < 25.0:
-            low_p85_ms, low_cov = _compute_beat_grid_jitter(
-                features.kick_onset, env_sr, best.snapped_bpm, best.offset_ms
+        beat_period_ms = 60000.0 / max(1.0, best.snapped_bpm)
+        if sub16_p85_ms < 25.0 and sub16_p85_ms < (beat_period_ms / 8.0) * 0.45:
+            old_p85 = best.p85_ms
+            best.p85_ms = round(sub16_p85_ms, 1)
+            syncopated_calibrated = True
+            syncopated_p85_note = (
+                f"检测到显著 1/16 切分/反拍律动，网格对齐偏差 p85 已改按 1/16 细分格测算"
+                f"（{old_p85:.1f} ms → {best.p85_ms:.1f} ms）。"
             )
-            if low_cov >= 0.25 and low_p85_ms < 35.0 and low_p85_ms < best.p85_ms * 0.5:
-                old_p85 = best.p85_ms
-                best.p85_ms = round(low_p85_ms, 1)
-                syncopated_calibrated = True
-                syncopated_p85_note = (
-                    f"检测到显著 1/16 切分旋律（1/16 细分格 p85 = {sub16_p85_ms:.1f} ms），"
-                    f"主拍对齐偏差 p85 已改用低频底鼓带测算（{old_p85:.1f} ms → {best.p85_ms:.1f} ms，底鼓覆盖率 {low_cov * 100:.0f}%）。"
-                )
 
-    if best.alignment_ratio >= 4.0 and (best.p85_ms <= 12.0 or (syncopated_calibrated and best.p85_ms <= 18.0)) and steady_pct >= 80.0:
+    if best.alignment_ratio >= 4.0 and (best.p85_ms <= 12.0 or (syncopated_calibrated and best.p85_ms < 25.0)) and steady_pct >= 80.0:
         confidence = "高"
     elif best.alignment_ratio >= 2.5 and best.p85_ms <= 22.0 and steady_pct >= 60.0:
         confidence = "中"

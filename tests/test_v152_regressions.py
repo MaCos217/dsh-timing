@@ -26,12 +26,11 @@ def _add_pulses(env: np.ndarray, env_sr: float, times_sec: np.ndarray, amp: floa
 
 
 class TestV152Regressions(unittest.TestCase):
-    def test_version_1_5_2(self) -> None:
-        self.assertEqual(song_analyzer.__version__, "1.5.2")
+    def test_version_sync_v152_plus(self) -> None:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "package.json"), "r", encoding="utf-8") as f:
             pkg = json.load(f)
-        self.assertEqual(pkg["version"], "1.5.2")
+        self.assertEqual(song_analyzer.__version__, pkg["version"])
 
     def test_128_bpm_syncopated_16th_melody_calibrates_p85_with_kick_to_high_confidence(self) -> None:
         # Positive case: 128 BPM steady kick + strong syncopated melody hitting exact 1/16th-note grid (+1/4 beat = 117.2ms)

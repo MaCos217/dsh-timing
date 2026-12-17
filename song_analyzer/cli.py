@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sys
@@ -478,13 +479,23 @@ def run_high_bpm_analysis(
     )
     _reconcile_steady_octave_v2(v1, v2)
     _sync_steady_v2_to_v1(v1, v2)
-    v3 = (
-        analyze_style_v3(audio_22k, sr_22k, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
-        if enable_v3
-        else None
-    )
-    v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio_22k, sr=sr_22k) if enable_v4 else None
-    quality = analyze_audio_quality(audio, sr, info)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        fut_v3 = (
+            pool.submit(
+                analyze_style_v3, audio_22k, sr_22k, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir
+            )
+            if enable_v3
+            else None
+        )
+        fut_v4 = (
+            pool.submit(analyze_rhythm_game_v4, features, info, v1, v2=v2, audio=audio_22k, sr=sr_22k)
+            if enable_v4
+            else None
+        )
+        fut_q = pool.submit(analyze_audio_quality, audio, sr, info)
+        v3 = fut_v3.result() if fut_v3 is not None else None
+        v4 = fut_v4.result() if fut_v4 is not None else None
+        quality = fut_q.result()
 
     if html_out:
         generate_html_report(v1, html_out, v2_result=v2, v3_result=v3, v4_result=v4, quality_result=quality)
@@ -634,14 +645,25 @@ def run_analysis_ex(
     _sync_steady_v2_to_v1(v1, v2)
     if reconciled and v4 is not None:
         v4.chart_exports = _build_chart_exports(v1, v2, v4.meter_numerator)
-    v3 = (
-        analyze_style_v3(audio_22k, sr_22k, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir)
-        if enable_v3
-        else None
-    )
-    if v4 is None and enable_v4:
-        v4 = analyze_rhythm_game_v4(features, info, v1, v2=v2, audio=audio_22k, sr=sr_22k)
-    quality = analyze_audio_quality(audio, sr, info)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        fut_v3 = (
+            pool.submit(
+                analyze_style_v3, audio_22k, sr_22k, features, info, v1, v2=v2, backend=style_backend, onnx_model_dir=onnx_dir
+            )
+            if enable_v3
+            else None
+        )
+        fut_v4 = (
+            pool.submit(analyze_rhythm_game_v4, features, info, v1, v2=v2, audio=audio_22k, sr=sr_22k)
+            if (v4 is None and enable_v4)
+            else None
+        )
+        fut_q = pool.submit(analyze_audio_quality, audio, sr, info)
+        v3 = fut_v3.result() if fut_v3 is not None else None
+        if fut_v4 is not None:
+            v4 = fut_v4.result()
+        quality = fut_q.result()
 
     if html_out:
         generate_html_report(v1, html_out, v2_result=v2, v3_result=v3, v4_result=v4, quality_result=quality)
